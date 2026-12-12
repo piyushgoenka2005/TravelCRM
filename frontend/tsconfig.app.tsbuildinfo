@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/vite-env.d.ts","./src/components/layout.tsx","./src/lib/api.ts","./src/pages/bookingspage.tsx","./src/pages/customerspage.tsx","./src/pages/dashboardpage.tsx","./src/pages/ledgerpage.tsx","./src/pages/metasearchpage.tsx","./src/pages/pricewatchpage.tsx"],"version":"5.7.3"}
