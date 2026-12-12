@@ -174,3 +174,90 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
   - `npm run build` (`tsc -b && vite build`) — **Passed** (`1597` modules transformed, built `dist/` in `8.64s`).
 - **Intentionally Left Unchanged:**
   - Backend files (`app/`, `api/`, `tests/`), `package.json`, `vercel.json`, `.gitignore`, and `README.md`.
+
+---
+
+## Iteration 6 — Fix API proxy 500 error, add unified dev launcher, and add international airports dropdown
+
+### Last update
+
+`2026-12-12 21:19 IST` · Commit: `pending (manual commit)` — `feat: add searchable international airports dropdown and fix dev API proxy`
+
+### Expected change and Functioning
+
+- Diagnose why `/api/v1/alerts`, `/api/v1/connectors`, and `/api/v1/search/flights` returned `500 Internal Server Error` in local dev (confirmed backend was not running on port `8000` and Vite proxy targeted `localhost:8000` instead of `127.0.0.1:8000`).
+- Provide a single `npm run dev` command that launches both FastAPI (`127.0.0.1:8000`) and Vite (`5173`) together.
+- Replace plain text `Origin` and `Destination` inputs on Search and Price Watch pages with a searchable dropdown covering major Indian and international airports (plus custom 3-letter IATA support).
+
+### Edits made
+
+- **Dev Proxy & Unified Launcher (`vite.config.ts`, `scripts/dev.mjs`, `package.json`, `README.md`, `src/lib/api.ts`):**
+  - Updated `vite.config.ts` proxy target from `http://localhost:8000` to `http://127.0.0.1:8000` to avoid Node/Windows IPv6 `::1` vs IPv4 `127.0.0.1` mismatch.
+  - Added `scripts/dev.mjs` and updated `npm run dev` in `package.json` to start both Uvicorn (`8000`) and Vite (`5173`) simultaneously (`dev:ui` kept for Vite-only).
+  - Enhanced `src/lib/api.ts` error reporting so proxy `500` responses clearly indicate if the backend on port `8000` is unreachable.
+- **International Airports Dropdown (`src/data/airports.ts`, `src/components/AirportSelect.tsx`, `src/pages/MetaSearchPage.tsx`, `src/pages/PriceWatchPage.tsx`):**
+  - Created `src/data/airports.ts` with major Indian commercial airports and international hubs across Middle East, Asia-Pacific, Europe, UK, Americas, Africa, and Oceania.
+  - Created `src/components/AirportSelect.tsx` searchable combobox supporting lookup by IATA code, city, country, or airport name, plus custom 3-letter IATA entry.
+  - Wired `AirportSelect` into `Origin` and `Destination` fields on both `MetaSearchPage.tsx` and `PriceWatchPage.tsx`.
+- **Verification Performed:**
+  - `.\.venv\Scripts\python.exe -m pytest -v` — **3/3 passed**.
+  - `.\.venv\Scripts\ruff.exe check app api tests` — **All checks passed.**
+  - `node --check scripts/dev.mjs` — **Passed.**
+  - `npm run build` (`tsc -b && vite build`) — **Passed** (`1599` modules transformed, built `dist/` in `4.28s`).
+- **Intentionally Left Unchanged:**
+  - Backend route logic (`app/main.py`, `app/db.py`, `app/connectors/indigo.py`), `api/index.py`, `vercel.json`, and `.gitignore`.
+
+## Iteration 7 — Add full 5,746-airport global dataset and remove internal UI copy
+
+### Last update
+
+`2026-12-12 21:44 IST` · Commit: `feat: add global 5746-airport dataset and polish production UI copy`
+
+### Expected change and Functioning
+
+- Expand the flight search Origin and Destination dropdowns to cover all national and international IATA airports worldwide.
+- Remove all internal developer jargon, raw enum/snake_case strings, mock wording (such as `"Powered by secondary search_pricing account"`), and dummy pre-filled values across the UI so the website reads cleanly for travel agency end users.
+
+### Edits made
+
+- Added `src/data/airports.json` containing 5,746 worldwide national and international IATA airports (`[code, city, name, country]`), combining OpenFlights IATA records with newer Indian and international hubs (`GOX`, `AYJ`, `HSR`, `DBR`, `CNN`, `STV`, `BER`, `PKX`, `TFU`, `PKR`, `SAI`, etc.), and updated `src/data/airports.ts` to map it to `AIRPORTS`.
+- Updated `src/components/AirportSelect.tsx` to search across all 5,746 airports with ranked matching (exact IATA, IATA prefix, city prefix, then city/airport/country match), capped at 80 rendered rows for fast dropdown interaction, plus custom 3-letter IATA entry support.
+- Updated `src/components/Layout.tsx`, `src/pages/HomePage.tsx`, `src/pages/MetaSearchPage.tsx`, `src/pages/PriceWatchPage.tsx`, and `src/pages/ConnectorsPage.tsx` to replace internal account/role strings, raw webhook paths, dummy pre-filled PNR/flight fields, and status snake_case labels with clean production agency copy and formatted badges (`Connected`, `Awaiting OTP`, `Not Connected`, `Active`, `Paused`, `Online`, `Unavailable`).
+- Verified TypeScript and Vite production build (`npm run build`: `tsc -b && vite build`, 1600 modules transformed, built in 5.42s) and audited `src/` for any remaining user-visible mock/internal strings.
+- Left internal API TypeScript union literals (`"main_pnr" | "search_pricing"`, `"awaiting_otp"`, `"in_app"`) unchanged to keep backend API compatibility.
+
+## Iteration 8 — Diagnose unreachable API on port 8000 and scope uvicorn reload watcher
+
+### Last update
+
+`2026-12-12 21:55 IST` · Commit: `fix: scope uvicorn reload watcher to app and unify API error handling`
+
+### Expected change and Functioning
+
+- Diagnose why the browser at `localhost:5173/connectors` displays `"Backend API is unreachable on port 8000"`.
+- Ensure the local `npm run dev` script starts FastAPI cleanly without scanning `node_modules` or `.venv`, and ensure all API calls surface consistent error/FastAPI `detail` messages.
+
+### Edits made
+
+- Updated `scripts/dev.mjs` and `package.json` (`dev:api`) to pass `--reload-dir app` to `uvicorn`, preventing WatchFiles from watching `node_modules/` and `.venv/` and speeding up backend startup on Windows.
+- Updated `src/lib/api.ts` so every API helper (`connectIndigo`, `syncMainAccountPnrs`, `listPnrWatches`, `createPnrWatch`, `checkSinglePnr`, `runDuePnrChecks`, `updatePnrWatchStatus`, `listAlerts`, `listConnectors`, `searchFlights`) uses `readErrorMessage` to extract JSON `detail` errors or show the port-8000 unreachable guidance.
+- Verified `node scripts/dev.mjs` serves `GET /api/v1/connectors` (`HTTP 200`, `[]`) both directly on `http://127.0.0.1:8000` and through Vite's `/api` proxy, verified `npm run build` (`1600 modules transformed`, built in `12.55s`), and verified `.venv\Scripts\python.exe -m pytest -q` (`3 passed, 1 warning in 2.66s`).
+
+## Iteration 9 — Remove test fixture leakage, require connected IndiGo accounts, and add PNR delete
+
+### Last update
+
+`2026-12-12 22:03 IST` · Commit: `fix: isolate test DB, require connected accounts, and support deleting PNR watches`
+
+### Expected change and Functioning
+
+- Eliminate the invalid synthetic PNR `AB12CD` and alert (`Save ₹950`) that appeared in the live database after running tests or fixture fallbacks.
+- Ensure flight search, PNR import, and Price Watch checks strictly require connected IndiGo accounts instead of falling back to fixture data, and allow deleting any monitored PNR from the UI.
+
+### Edits made
+
+- Updated `app/db.py` to change default `indigo_mode` from `"fixture"` to `"live"` so the running application never fabricates synthetic PNRs or fares when no live adapter is active.
+- Updated `app/main.py` so `sync_pnrs_from_main_account`, `search_flights`, and `_run_pnr_watch_check` always return HTTP `409` if the required IndiGo account is not connected, handle connector `RuntimeError`/HTTP failures cleanly, and added `DELETE /api/v1/pnr-watches/{watch_id}`.
+- Updated `src/lib/api.ts` (`deletePnrWatch`) and `src/pages/PriceWatchPage.tsx` to add a **Remove** button per monitored PNR and catch/display errors on **Check Now**, **Pause/Resume**, and **Remove**.
+- Updated `tests/test_app.py` with an `autouse` `isolated_test_env` fixture (`tmp_path` SQLite DB + monkeypatched `indigo_mode="fixture"`) so `pytest` never touches `travel_watch.db`, plus tests for disconnected `409` rejection and PNR watch deletion.
+- Cleared leftover test rows (`AB12CD` and its alert) from `travel_watch.db` and verified `live_pnrs: 0`, `live_alerts: 0`, `pytest` (`4 passed`), `ruff check` (`All checks passed!`), and `npm run build` (`built in 10.39s`).

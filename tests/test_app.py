@@ -1,19 +1,64 @@
+from collections.abc import Generator
 from datetime import date, timedelta
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
-from app.db import AlertLog, OtpInbox, PnrWatch, SessionLocal, VendorConnection, init_db
+import app.db as db_module
+from app.db import Base, settings
 from app.main import app
 
 
-def _reset_db() -> None:
-    init_db()
-    with SessionLocal() as db:
-        db.query(AlertLog).delete()
-        db.query(PnrWatch).delete()
-        db.query(OtpInbox).delete()
-        db.query(VendorConnection).delete()
-        db.commit()
+@pytest.fixture(autouse=True)
+def isolated_test_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Generator[None, None, None]:
+    """Run every test against an isolated temporary SQLite DB and fixture mode."""
+    test_db_path = tmp_path / "test_travel_watch.db"
+    test_engine = create_engine(
+        f"sqlite:///{test_db_path}",
+        connect_args={"check_same_thread": False},
+    )
+    TestSessionLocal = sessionmaker(bind=test_engine, autocommit=False, autoflush=False)
+
+    monkeypatch.setattr(db_module, "engine", test_engine)
+    monkeypatch.setattr(db_module, "SessionLocal", TestSessionLocal)
+    monkeypatch.setattr(settings, "indigo_mode", "fixture")
+
+    Base.metadata.create_all(bind=test_engine)
+    try:
+        yield
+    finally:
+        test_engine.dispose()
+
+
+def _connect_fixture_account(client: TestClient, role: str, email: str) -> None:
+    resp = client.post(
+        "/api/v1/connectors/indigo/connect",
+        json={
+            "account_role": role,
+            "login_id": f"agent_{role}",
+            "password": "secret-password",
+            "otp_email_id": email,
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "awaiting_otp"
+
+    hook = client.post(
+        "/api/v1/webhooks/inbound-email",
+        json={
+            "to": email,
+            "from": "noreply@goindigo.in",
+            "subject": "IndiGo Login Verification",
+            "text": "Your IndiGo OTP code is 482910. Valid for 10 mins.",
+        },
+    )
+    assert hook.status_code == 200
+    assert hook.json()["otp_caught"] is True
 
 
 def test_health_endpoint() -> None:
@@ -23,49 +68,38 @@ def test_health_endpoint() -> None:
         assert resp.json()["status"] == "ok"
 
 
-def test_dual_account_indigo_connect_and_otp_webhook() -> None:
-    _reset_db()
+def test_disconnected_indigo_accounts_reject_sync_and_search() -> None:
     with TestClient(app) as client:
-        # 1. Connect secondary pricing account (awaits OTP)
-        conn_resp = client.post(
-            "/api/v1/connectors/indigo/connect",
+        sync_resp = client.post("/api/v1/connectors/indigo/sync-pnrs")
+        assert sync_resp.status_code == 409
+
+        search_resp = client.post(
+            "/api/v1/search/flights",
             json={
-                "account_role": "search_pricing",
-                "login_id": "pricing_agent_01",
-                "password": "secret-password",
-                "otp_email_id": "otp+pricing@example.com",
+                "origin": "CCU",
+                "destination": "DEL",
+                "travel_date": str(date.today() + timedelta(days=7)),
+                "cabin": "Economy",
             },
         )
-        assert conn_resp.status_code == 200
-        assert conn_resp.json()["status"] == "awaiting_otp"
+        assert search_resp.status_code == 409
 
-        # 2. Forwarded OTP arrives at inbound email webhook
-        hook_resp = client.post(
-            "/api/v1/webhooks/inbound-email",
-            json={
-                "to": "otp+pricing@example.com",
-                "from": "noreply@goindigo.in",
-                "subject": "IndiGo Login Verification",
-                "text": "Your IndiGo OTP code is 482910. Valid for 10 mins.",
-            },
-        )
-        assert hook_resp.status_code == 200
-        body = hook_resp.json()
-        assert body["otp_caught"] is True
-        assert len(body["connections_verified"]) == 1
 
-        # 3. Verify connector is now connected
+def test_dual_account_indigo_connect_and_otp_webhook() -> None:
+    with TestClient(app) as client:
+        _connect_fixture_account(client, "search_pricing", "otp+pricing@example.com")
         conns = client.get("/api/v1/connectors").json()
         assert len(conns) == 1
         assert conns[0]["status"] == "connected"
         assert conns[0]["account_role"] == "search_pricing"
 
 
-def test_meta_search_pnr_sync_and_alert_deduplication() -> None:
-    _reset_db()
+def test_meta_search_pnr_sync_alert_deduplication_and_delete() -> None:
     with TestClient(app) as client:
+        _connect_fixture_account(client, "main_pnr", "otp+main@example.com")
+        _connect_fixture_account(client, "search_pricing", "otp+pricing@example.com")
+
         travel = date.today() + timedelta(days=14)
-        # Search flights
         search_resp = client.post(
             "/api/v1/search/flights",
             json={
@@ -80,7 +114,6 @@ def test_meta_search_pnr_sync_and_alert_deduplication() -> None:
         assert len(offers) >= 1
         assert offers[0]["total_fare"] <= offers[-1]["total_fare"]
 
-        # Sync PNRs from main_pnr fixture & run due cron check
         sync_resp = client.post("/api/v1/connectors/indigo/sync-pnrs")
         assert sync_resp.status_code == 200
         assert sync_resp.json()["newly_enrolled"] == 1
@@ -92,6 +125,12 @@ def test_meta_search_pnr_sync_and_alert_deduplication() -> None:
 
         # Second check should NOT duplicate alert for the same fare
         watches = client.get("/api/v1/pnr-watches").json()
-        second_check = client.post(f"/api/v1/pnr-watches/{watches[0]['id']}/check").json()
+        watch_id = watches[0]["id"]
+        second_check = client.post(f"/api/v1/pnr-watches/{watch_id}/check").json()
         assert second_check["alert_sent"] is False
         assert len(client.get("/api/v1/alerts").json()) == 1
+
+        # Deleting the watch removes it cleanly
+        del_resp = client.delete(f"/api/v1/pnr-watches/{watch_id}")
+        assert del_resp.status_code == 200
+        assert client.get("/api/v1/pnr-watches").json() == []

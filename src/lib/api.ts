@@ -76,9 +76,36 @@ export interface AlertItem {
   sent_at: string;
 }
 
+async function readErrorMessage(res: Response, fallback: string): Promise<string> {
+  let body = "";
+  try {
+    body = (await res.text()).trim();
+  } catch {
+    body = "";
+  }
+
+  if (res.status >= 500 && !body) {
+    return "Backend API is unreachable on port 8000. Run 'npm run dev' (or 'npm run dev:api' if Vite is already running).";
+  }
+
+  if (body) {
+    try {
+      const parsed = JSON.parse(body) as { detail?: unknown };
+      if (typeof parsed.detail === "string" && parsed.detail) {
+        return `${fallback}: ${parsed.detail}`;
+      }
+    } catch {
+      // Fall through to plain-text error response
+    }
+    return `${fallback} (${res.status}): ${body}`;
+  }
+
+  return `${fallback} (${res.status})`;
+}
+
 export async function listConnectors(): Promise<ConnectorPublic[]> {
   const res = await fetch(`${API_BASE}/connectors`);
-  if (!res.ok) throw new Error(`Failed to fetch connectors (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to fetch connectors"));
   return res.json();
 }
 
@@ -93,13 +120,13 @@ export async function connectIndigo(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`Failed to connect IndiGo (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to connect IndiGo"));
   return res.json();
 }
 
 export async function syncMainAccountPnrs(): Promise<{ fetched: number; newly_enrolled: number }> {
   const res = await fetch(`${API_BASE}/connectors/indigo/sync-pnrs`, { method: "POST" });
-  if (!res.ok) throw new Error(`PNR sync failed (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "PNR sync failed"));
   return res.json();
 }
 
@@ -114,13 +141,13 @@ export async function searchFlights(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`Search failed (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Search failed"));
   return res.json();
 }
 
 export async function listPnrWatches(): Promise<PnrWatchItem[]> {
   const res = await fetch(`${API_BASE}/pnr-watches`);
-  if (!res.ok) throw new Error(`Failed to load watches (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load watches"));
   return res.json();
 }
 
@@ -142,19 +169,19 @@ export async function createPnrWatch(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(`Failed to enroll PNR (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to enroll PNR"));
   return res.json();
 }
 
 export async function checkSinglePnr(watchId: string): Promise<Record<string, unknown>> {
   const res = await fetch(`${API_BASE}/pnr-watches/${watchId}/check`, { method: "POST" });
-  if (!res.ok) throw new Error(`Check failed (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Check failed"));
   return res.json();
 }
 
 export async function runDuePnrChecks(): Promise<{ checked: number }> {
   const res = await fetch(`${API_BASE}/cron/check-pnrs`, { method: "POST" });
-  if (!res.ok) throw new Error(`Batch check failed (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Batch check failed"));
   return res.json();
 }
 
@@ -167,11 +194,18 @@ export async function updatePnrWatchStatus(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ status }),
   });
-  if (!res.ok) throw new Error(`Status update failed (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Status update failed"));
+}
+
+export async function deletePnrWatch(watchId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/pnr-watches/${watchId}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Delete failed"));
 }
 
 export async function listAlerts(): Promise<AlertItem[]> {
   const res = await fetch(`${API_BASE}/alerts`);
-  if (!res.ok) throw new Error(`Failed to load alerts (${res.status})`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load alerts"));
   return res.json();
 }

@@ -134,7 +134,7 @@ export function Layout({ children }: { children: ReactNode }) {
 
           <div className="hidden items-center gap-2 rounded-full border border-slate-200/80 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 sm:flex">
             <span className="h-2 w-2 rounded-full bg-emerald-500" />
-            IndiGo Ready
+            IndiGo
           </div>
         </div>
       </header>
@@ -178,7 +178,7 @@ export function Layout({ children }: { children: ReactNode }) {
         <div className="flex items-center gap-4">
           <span className="flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-emerald-500" />
-            IndiGo Connector Active
+            IndiGo Airline Portal
           </span>
           <span>{alerts.length} Price Watch Alerts</span>
         </div>

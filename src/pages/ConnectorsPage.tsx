@@ -2,6 +2,12 @@ import { FormEvent, useEffect, useState } from "react";
 import { KeyRound, ShieldCheck } from "lucide-react";
 import { connectIndigo, ConnectorPublic, listConnectors } from "../lib/api";
 
+function formatStatusLabel(status?: string): string {
+  if (status === "connected") return "Connected";
+  if (status === "awaiting_otp") return "Awaiting OTP";
+  return "Not Connected";
+}
+
 export function ConnectorsPage() {
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
   const [editingRole, setEditingRole] = useState<"main_pnr" | "search_pricing" | null>(null);
@@ -27,7 +33,7 @@ export function ConnectorsPage() {
     const existing = connectors.find((c) => c.account_role === role);
     setLoginId(existing?.login_id ?? "");
     setPassword("");
-    setOtpEmail(existing?.otp_email_id ?? `otp+${role}@yourdomain.com`);
+    setOtpEmail(existing?.otp_email_id ?? "");
     setEditingRole(role);
     setError(null);
   }
@@ -61,13 +67,13 @@ export function ConnectorsPage() {
   }> = [
     {
       role: "main_pnr",
-      title: "Main IndiGo Account (PNR Import Only)",
-      purpose: "Used strictly for infrequent PNR sync. Never used for search or fare polling.",
+      title: "IndiGo Booking & PNR Account",
+      purpose: "Used exclusively to import your agency's booked PNRs into Price Watch.",
     },
     {
       role: "search_pricing",
-      title: "Secondary IndiGo Account (Search & Pricing)",
-      purpose: "Handles live Flight Meta-Search and scheduled Price Watch checks.",
+      title: "IndiGo Fare Search Account",
+      purpose: "Used for live Flight Meta-Search and scheduled fare monitoring.",
     },
   ];
 
@@ -75,18 +81,14 @@ export function ConnectorsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-bold text-slate-900">Suppliers &amp; IndiGo Connectors</h2>
+          <h2 className="text-2xl font-bold text-slate-900">Suppliers &amp; Airline Connections</h2>
           <p className="mt-0.5 text-sm text-slate-500">
-            Separate your main PNR account from search/pricing traffic. Forward OTP emails to{" "}
-            <code className="rounded-md bg-slate-100 px-1.5 py-0.5 text-xs text-slate-700">
-              POST /api/v1/webhooks/inbound-email
-            </code>
-            .
+            Connect your IndiGo portal accounts and configure your OTP forwarding email for automatic login verification.
           </p>
         </div>
         <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-600">
           <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-          Extensible to Air India &amp; MakeMyTrip
+          IndiGo Portal Integration
         </span>
       </div>
 
@@ -123,7 +125,7 @@ export function ConnectorsPage() {
                         : "bg-slate-200/70 text-slate-600"
                   }`}
                 >
-                  {conn?.status ?? "not_connected"}
+                  {formatStatusLabel(conn?.status)}
                 </span>
               </div>
 
@@ -156,8 +158,9 @@ export function ConnectorsPage() {
           className="space-y-4 rounded-2xl border border-indigo-200 bg-indigo-50/30 p-5"
         >
           <h3 className="text-sm font-bold text-slate-900">
-            Configure IndiGo (
-            {editingRole === "main_pnr" ? "Main PNR Account" : "Search / Pricing Account"})
+            {editingRole === "main_pnr"
+              ? "Configure IndiGo Booking & PNR Account"
+              : "Configure IndiGo Fare Search Account"}
           </h3>
           <div className="grid gap-4 sm:grid-cols-3">
             <label className="text-xs font-semibold text-slate-600">
@@ -166,26 +169,29 @@ export function ConnectorsPage() {
                 required
                 value={loginId}
                 onChange={(e) => setLoginId(e.target.value)}
+                placeholder="Agency portal ID"
                 className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
               />
             </label>
             <label className="text-xs font-semibold text-slate-600">
-              Password (stored encrypted)
+              Password
               <input
                 required
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                placeholder="Portal password"
                 className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
               />
             </label>
             <label className="text-xs font-semibold text-slate-600">
-              OTP Forwarding Email ID
+              OTP Forwarding Email
               <input
                 required
                 type="email"
                 value={otpEmail}
                 onChange={(e) => setOtpEmail(e.target.value)}
+                placeholder="otp@youragency.com"
                 className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
               />
             </label>
@@ -196,7 +202,7 @@ export function ConnectorsPage() {
               disabled={saving}
               className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
             >
-              {saving ? "Saving..." : "Save & Await OTP"}
+              {saving ? "Saving..." : "Save & Verify via OTP"}
             </button>
             <button
               type="button"

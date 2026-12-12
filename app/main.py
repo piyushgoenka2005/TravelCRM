@@ -135,9 +135,14 @@ def _try_complete_connection_with_otp(
         return False
 
     password = decrypt_secret(conn.encrypted_password)
-    session_json = connector.verify_login_with_otp(
-        login_id=conn.login_id, password=password, otp_code=otp_row.otp_code
-    )
+    try:
+        session_json = connector.verify_login_with_otp(
+            login_id=conn.login_id, password=password, otp_code=otp_row.otp_code
+        )
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        conn.status = "error"
+        conn.last_error = str(exc)
+        return False
     otp_row.is_used = True
     conn.encrypted_session_data = encrypt_secret(session_json)
     conn.status = "connected"
@@ -159,10 +164,10 @@ def _run_pnr_watch_check(db: Session, watch: PnrWatch) -> dict:
             VendorConnection.status == "connected",
         )
     )
-    if pricing_conn is None and settings.indigo_mode != "fixture":
+    if pricing_conn is None:
         raise HTTPException(
             status_code=409,
-            detail="Secondary search_pricing account is not connected.",
+            detail="IndiGo Fare Search Account is not connected. Connect it on the Suppliers page first.",
         )
 
     session_data = (
@@ -372,15 +377,21 @@ def sync_pnrs_from_main_account(db: DbSession) -> dict:
             VendorConnection.status == "connected",
         )
     )
-    if main_conn is None and settings.indigo_mode != "fixture":
-        raise HTTPException(status_code=409, detail="Main PNR IndiGo account is not connected.")
+    if main_conn is None:
+        raise HTTPException(
+            status_code=409,
+            detail="IndiGo Booking & PNR Account is not connected. Connect it on the Suppliers page first.",
+        )
 
     session_data = (
         decrypt_secret(main_conn.encrypted_session_data)
-        if main_conn and main_conn.encrypted_session_data
+        if main_conn.encrypted_session_data
         else None
     )
-    pnrs: list[PnrRecord] = CONNECTORS["indigo"].fetch_pnrs(session_data=session_data)
+    try:
+        pnrs: list[PnrRecord] = CONNECTORS["indigo"].fetch_pnrs(session_data=session_data)
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     added = 0
     for record in pnrs:
@@ -415,15 +426,15 @@ def search_flights(payload: SearchRequest, db: DbSession) -> dict:
             VendorConnection.status == "connected",
         )
     )
-    if pricing_conn is None and settings.indigo_mode != "fixture":
+    if pricing_conn is None:
         raise HTTPException(
             status_code=409,
-            detail="Secondary search_pricing IndiGo account is not connected.",
+            detail="IndiGo Fare Search Account is not connected. Connect it on the Suppliers page first.",
         )
 
     session_data = (
         decrypt_secret(pricing_conn.encrypted_session_data)
-        if pricing_conn and pricing_conn.encrypted_session_data
+        if pricing_conn.encrypted_session_data
         else None
     )
 
@@ -521,6 +532,16 @@ def update_pnr_watch_status(
     watch.status = payload.status
     db.commit()
     return {"id": watch.id, "status": watch.status}
+
+
+@app.delete("/api/v1/pnr-watches/{watch_id}")
+def delete_pnr_watch(watch_id: str, db: DbSession) -> dict[str, str]:
+    watch = db.get(PnrWatch, watch_id)
+    if watch is None:
+        raise HTTPException(status_code=404, detail="PNR watch not found")
+    db.delete(watch)
+    db.commit()
+    return {"status": "deleted"}
 
 
 @app.post("/api/v1/pnr-watches/{watch_id}/check")

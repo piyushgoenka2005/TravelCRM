@@ -1,10 +1,12 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Activity, Check, KeyRound, Plane, RefreshCw } from "lucide-react";
+import { AirportSelect } from "../components/AirportSelect";
 import {
   AlertItem,
   checkSinglePnr,
   createPnrWatch,
+  deletePnrWatch,
   listAlerts,
   listPnrWatches,
   PnrWatchItem,
@@ -17,12 +19,14 @@ export function PriceWatchPage() {
   const navigate = useNavigate();
   const [watches, setWatches] = useState<PnrWatchItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [pnr, setPnr] = useState("XY98ZT");
-  const [lastName, setLastName] = useState("SHARMA");
+  const [pnr, setPnr] = useState("");
+  const [lastName, setLastName] = useState("");
   const [origin, setOrigin] = useState("CCU");
   const [destination, setDestination] = useState("DEL");
-  const [travelDate, setTravelDate] = useState("2026-12-26");
-  const [flightNumber, setFlightNumber] = useState("6E-204");
+  const [travelDate, setTravelDate] = useState(() =>
+    new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
+  );
+  const [flightNumber, setFlightNumber] = useState("");
   const [paidFare, setPaidFare] = useState(5800);
   const [reissueFee, setReissueFee] = useState(300);
   const [minSavings, setMinSavings] = useState(200);
@@ -72,7 +76,7 @@ export function PriceWatchPage() {
     setError(null);
     try {
       const res = await syncMainAccountPnrs();
-      setStatusMessage(`Synced ${res.fetched} PNR(s) from Main Account (${res.newly_enrolled} new).`);
+      setStatusMessage(`Imported ${res.fetched} PNR(s) from IndiGo (${res.newly_enrolled} new).`);
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "PNR sync failed");
@@ -83,7 +87,7 @@ export function PriceWatchPage() {
     setError(null);
     try {
       const res = await runDuePnrChecks();
-      setStatusMessage(`Checked ${res.checked} due PNR(s) using secondary pricing account.`);
+      setStatusMessage(`Checked ${res.checked} active PNR(s).`);
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Batch check failed");
@@ -128,7 +132,7 @@ export function PriceWatchPage() {
             onClick={handleSyncMain}
             className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
-            Sync PNRs (Main Account)
+            Import PNRs
           </button>
           <button
             type="button"
@@ -149,8 +153,10 @@ export function PriceWatchPage() {
         <label className="text-xs font-semibold text-slate-600">
           PNR
           <input
+            required
             value={pnr}
             onChange={(e) => setPnr(e.target.value)}
+            placeholder="e.g. AB12CD"
             className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold uppercase focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
@@ -159,27 +165,12 @@ export function PriceWatchPage() {
           <input
             value={lastName}
             onChange={(e) => setLastName(e.target.value)}
+            placeholder="Passenger surname"
             className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm uppercase focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
-        <label className="text-xs font-semibold text-slate-600">
-          Origin
-          <input
-            value={origin}
-            onChange={(e) => setOrigin(e.target.value)}
-            maxLength={3}
-            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm uppercase focus:border-[#5B4CE4] focus:outline-none"
-          />
-        </label>
-        <label className="text-xs font-semibold text-slate-600">
-          Destination
-          <input
-            value={destination}
-            onChange={(e) => setDestination(e.target.value)}
-            maxLength={3}
-            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm uppercase focus:border-[#5B4CE4] focus:outline-none"
-          />
-        </label>
+        <AirportSelect label="Origin" value={origin} onChange={setOrigin} />
+        <AirportSelect label="Destination" value={destination} onChange={setDestination} />
         <label className="text-xs font-semibold text-slate-600">
           Travel Date
           <input
@@ -192,8 +183,10 @@ export function PriceWatchPage() {
         <label className="text-xs font-semibold text-slate-600">
           Flight #
           <input
+            required
             value={flightNumber}
             onChange={(e) => setFlightNumber(e.target.value)}
+            placeholder="e.g. 6E-204"
             className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm uppercase focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
@@ -273,7 +266,7 @@ export function PriceWatchPage() {
               {watches.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
-                    No PNRs enrolled yet. Click &ldquo;Sync PNRs (Main Account)&rdquo; or enroll one above.
+                    No PNRs enrolled yet. Click &ldquo;Import PNRs&rdquo; or enroll one above.
                   </td>
                 </tr>
               ) : (
@@ -297,7 +290,7 @@ export function PriceWatchPage() {
                             : "bg-slate-100 text-slate-600"
                         }`}
                       >
-                        {w.status}
+                        {w.status === "active" ? "Active" : "Paused"}
                       </span>
                     </td>
                     <td className="space-x-2 px-4 py-3 text-right">
@@ -305,8 +298,17 @@ export function PriceWatchPage() {
                         type="button"
                         disabled={w.status !== "active"}
                         onClick={async () => {
-                          await checkSinglePnr(w.id);
-                          await refresh();
+                          setError(null);
+                          setStatusMessage(null);
+                          try {
+                            const res = await checkSinglePnr(w.id);
+                            if (res.status === "error" && typeof res.error === "string") {
+                              setError(res.error);
+                            }
+                            await refresh();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : "Check failed");
+                          }
                         }}
                         className="rounded-lg bg-[#5B4CE4] px-3 py-1 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-50"
                       >
@@ -315,15 +317,36 @@ export function PriceWatchPage() {
                       <button
                         type="button"
                         onClick={async () => {
-                          await updatePnrWatchStatus(
-                            w.id,
-                            w.status === "active" ? "paused" : "active"
-                          );
-                          await refresh();
+                          setError(null);
+                          try {
+                            await updatePnrWatchStatus(
+                              w.id,
+                              w.status === "active" ? "paused" : "active"
+                            );
+                            await refresh();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : "Status update failed");
+                          }
                         }}
                         className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                       >
                         {w.status === "active" ? "Pause" : "Resume"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setError(null);
+                          setStatusMessage(null);
+                          try {
+                            await deletePnrWatch(w.id);
+                            await refresh();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : "Delete failed");
+                          }
+                        }}
+                        className="rounded-lg border border-red-200 bg-white px-3 py-1 text-xs font-semibold text-red-600 hover:bg-red-50"
+                      >
+                        Remove
                       </button>
                     </td>
                   </tr>
@@ -375,7 +398,14 @@ export function PriceWatchPage() {
                     <Check className="h-3 w-3" /> Comparable fare
                   </span>
                   <span>·</span>
-                  <span>Channel: {a.channel}</span>
+                  <span>
+                    Alert:{" "}
+                    {a.channel === "in_app"
+                      ? "In-App"
+                      : a.channel === "email"
+                        ? "Email"
+                        : "Telegram"}
+                  </span>
                 </div>
               </div>
             ))}

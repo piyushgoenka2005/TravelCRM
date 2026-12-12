@@ -52,7 +52,7 @@ export function HomePage() {
     setNotice(null);
     try {
       const res = await runDuePnrChecks();
-      setNotice(`Checked ${res.checked} active PNR watch(es) on secondary pricing account.`);
+      setNotice(`Checked ${res.checked} active PNR watch(es).`);
       await loadAll();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "Could not run PNR checks");
@@ -66,7 +66,7 @@ export function HomePage() {
     setNotice(null);
     try {
       const res = await syncMainAccountPnrs();
-      setNotice(`Synced ${res.fetched} PNR(s) from Main IndiGo Account (${res.newly_enrolled} new).`);
+      setNotice(`Imported ${res.fetched} PNR(s) from IndiGo (${res.newly_enrolled} new).`);
       await loadAll();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "PNR sync failed");
@@ -139,7 +139,7 @@ export function HomePage() {
             <div className="rounded-xl border border-dashed border-slate-200 bg-white p-8 text-center">
               <p className="text-sm font-semibold text-slate-800">No PNRs enrolled yet</p>
               <p className="mt-1 text-xs text-slate-500">
-                Sync active PNRs from your Main IndiGo account or search live fares to watch a flight.
+                Import active PNRs from your IndiGo portal or search live fares to watch a flight.
               </p>
               <div className="mt-4 flex flex-wrap justify-center gap-2">
                 <button
@@ -148,7 +148,7 @@ export function HomePage() {
                   onClick={handleSyncMain}
                   className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
                 >
-                  Sync PNRs (Main Account)
+                  Import PNRs from IndiGo
                 </button>
                 <button
                   type="button"
@@ -289,12 +289,12 @@ export function HomePage() {
             <div className="flex items-center justify-between text-xs">
               <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
                 <ShieldCheck className="h-4 w-4 text-emerald-600" />
-                Account Isolation
+                Supplier Connections
               </span>
               <span className="text-slate-500">{connectedCount}/2 connected</span>
             </div>
             <p className="mt-1 text-[11px] text-slate-500">
-              Main IndiGo account handles PNR sync; secondary account runs all search &amp; fare checks.
+              Booking account imports PNRs; fare search account monitors live airline pricing.
             </p>
           </div>
         </div>

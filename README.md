@@ -50,10 +50,15 @@ python -m venv .venv
 npm install
 ```
 
-Run backend & frontend:
+Run backend & frontend together (FastAPI on `8000` + Vite on `5173`):
 ```powershell
-.\.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000
 npm run dev
+```
+
+Or run them separately:
+```powershell
+npm run dev:api
+npm run dev:ui
 ```
 
 Verify tests, linter & build:

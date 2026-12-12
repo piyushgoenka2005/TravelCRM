@@ -1,13 +1,16 @@
 import { FormEvent, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Activity, KeyRound, Plane, Search } from "lucide-react";
+import { AirportSelect } from "../components/AirportSelect";
 import { createPnrWatch, FlightOffer, searchFlights, SearchResponse } from "../lib/api";
 
 export function MetaSearchPage() {
   const navigate = useNavigate();
   const [origin, setOrigin] = useState("CCU");
   const [destination, setDestination] = useState("DEL");
-  const [travelDate, setTravelDate] = useState("2026-12-26");
+  const [travelDate, setTravelDate] = useState(() =>
+    new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10)
+  );
   const [cabin, setCabin] = useState("Economy");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -80,8 +83,9 @@ export function MetaSearchPage() {
             Suppliers
           </button>
         </div>
-        <span className="text-xs text-slate-500">
-          Powered by secondary <strong className="text-slate-700">search_pricing</strong> account
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600">
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+          Live Fare Comparison
         </span>
       </div>
 
@@ -90,24 +94,8 @@ export function MetaSearchPage() {
         onSubmit={handleSubmit}
         className="grid gap-4 rounded-2xl border border-slate-200/90 bg-slate-50/70 p-5 sm:grid-cols-5"
       >
-        <label className="text-xs font-semibold text-slate-600">
-          Origin
-          <input
-            value={origin}
-            onChange={(e) => setOrigin(e.target.value)}
-            maxLength={3}
-            className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold uppercase focus:border-[#5B4CE4] focus:outline-none"
-          />
-        </label>
-        <label className="text-xs font-semibold text-slate-600">
-          Destination
-          <input
-            value={destination}
-            onChange={(e) => setDestination(e.target.value)}
-            maxLength={3}
-            className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold uppercase focus:border-[#5B4CE4] focus:outline-none"
-          />
-        </label>
+        <AirportSelect label="Origin" value={origin} onChange={setOrigin} />
+        <AirportSelect label="Destination" value={destination} onChange={setDestination} />
         <label className="text-xs font-semibold text-slate-600">
           Travel Date
           <input
@@ -171,7 +159,7 @@ export function MetaSearchPage() {
               >
                 {vs.vendor_name}:{" "}
                 <strong className={vs.status === "ok" ? "text-emerald-700" : "text-red-600"}>
-                  {vs.status}
+                  {vs.status === "ok" ? "Online" : "Unavailable"}
                 </strong>{" "}
                 ({vs.result_count})
               </span>
@@ -197,7 +185,9 @@ export function MetaSearchPage() {
                         {offer.fare_family ?? "Standard"}
                       </span>
                       <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
-                        {offer.comparison_status}
+                        {offer.comparison_status === "comparable"
+                          ? "Comparable fare"
+                          : "Partial details"}
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-slate-500">
