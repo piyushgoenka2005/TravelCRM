@@ -66,6 +66,8 @@ export interface PnrWatchItem {
 export interface AlertItem {
   id: string;
   pnr: string;
+  passenger_last_name: string;
+  travel_date: string;
   route: string;
   flight_number: string;
   vendor_code: string;
@@ -179,7 +181,12 @@ export async function checkSinglePnr(watchId: string): Promise<Record<string, un
   return res.json();
 }
 
-export async function runDuePnrChecks(): Promise<{ checked: number }> {
+export async function runDuePnrChecks(): Promise<{
+  synced_fetched: number;
+  synced_new: number;
+  sync_error?: string | null;
+  checked: number;
+}> {
   const res = await fetch(`${API_BASE}/cron/check-pnrs`, { method: "POST" });
   if (!res.ok) throw new Error(await readErrorMessage(res, "Batch check failed"));
   return res.json();

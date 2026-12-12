@@ -261,3 +261,23 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
 - Updated `src/lib/api.ts` (`deletePnrWatch`) and `src/pages/PriceWatchPage.tsx` to add a **Remove** button per monitored PNR and catch/display errors on **Check Now**, **Pause/Resume**, and **Remove**.
 - Updated `tests/test_app.py` with an `autouse` `isolated_test_env` fixture (`tmp_path` SQLite DB + monkeypatched `indigo_mode="fixture"`) so `pytest` never touches `travel_watch.db`, plus tests for disconnected `409` rejection and PNR watch deletion.
 - Cleared leftover test rows (`AB12CD` and its alert) from `travel_watch.db` and verified `live_pnrs: 0`, `live_alerts: 0`, `pytest` (`4 passed`), `ruff check` (`All checks passed!`), and `npm run build` (`built in 10.39s`).
+
+## Iteration 10 — Remove manual PNR enrollment, auto-fetch from IndiGo, and enrich reissue alerts
+
+### Last update
+
+`2026-12-12 22:22 IST` · Commit: `feat: remove manual PNR enrollment in favor of auto-sync and reissue-ready alerts`
+
+### Expected change and Functioning
+
+- Remove manual PNR enrollment from the UI since agencies with 500+ monthly bookings auto-fetch all PNRs directly from their connected main IndiGo account.
+- Focus Price Watch on automatically syncing booked PNRs, monitoring fares for price drops, and surfacing complete PNR details (`PNR`, passenger surname, flight `#`, route, travel date, booked vs current fare, net savings) so agents can manually verify and reissue on IndiGo without in-app booking.
+
+### Edits made
+
+- Updated `src/pages/PriceWatchPage.tsx` to remove the manual PNR enrollment form, add a Booking/Fare Search connection overview strip, move **Price Drop Alerts — Ready to Reissue** (with copy-PNR button, passenger surname, travel date, and manual-reissue cue) to the top, and add search + status filters (`All`, `Price Drops`, `Active`, `Paused`) with 50-row pagination for 500+ auto-fetched PNRs.
+- Updated `src/pages/HomePage.tsx` to replace `"Enroll PNR"` and enrollment copy with auto-sync wording, show passenger/date on alert rows, and add error handling on single-PNR checks.
+- Updated `src/pages/MetaSearchPage.tsx` to remove the `"Watch Fare"` pseudo-PNR enrollment button so flight search strictly performs live fare comparison before manual IndiGo reissue.
+- Updated `src/pages/ConnectorsPage.tsx` to surface `last_error` and `"Attention Needed"` status when supplier verification fails.
+- Updated `app/main.py` (`_sync_main_pnrs`, `POST /api/v1/cron/check-pnrs`, `GET /api/v1/alerts`) and `app/notifier.py` so scheduled cron runs automatically pull new PNRs from `main_pnr` before checking fares, and alerts/notifications include `passenger_last_name`, `travel_date`, and manual reissue instructions.
+- Updated `src/lib/api.ts` and `tests/test_app.py`; verified `pytest -v` (`5 passed`), `ruff check app api tests` (`All checks passed!`), and `npm run build` (`1600 modules transformed`, built in `9.99s`).

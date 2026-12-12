@@ -2,7 +2,7 @@ import { FormEvent, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Activity, KeyRound, Plane, Search } from "lucide-react";
 import { AirportSelect } from "../components/AirportSelect";
-import { createPnrWatch, FlightOffer, searchFlights, SearchResponse } from "../lib/api";
+import { searchFlights, SearchResponse } from "../lib/api";
 
 export function MetaSearchPage() {
   const navigate = useNavigate();
@@ -15,13 +15,11 @@ export function MetaSearchPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<SearchResponse | null>(null);
-  const [watchedRef, setWatchedRef] = useState<string | null>(null);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setLoading(true);
     setError(null);
-    setWatchedRef(null);
     try {
       const response = await searchFlights({
         origin: origin.trim().toUpperCase(),
@@ -34,26 +32,6 @@ export function MetaSearchPage() {
       setError(err instanceof Error ? err.message : "Search request failed");
     } finally {
       setLoading(false);
-    }
-  }
-
-  async function handleWatchOffer(offer: FlightOffer) {
-    try {
-      await createPnrWatch({
-        pnr: `WATCH-${offer.flight_number}`,
-        passenger_last_name: "",
-        origin: offer.origin,
-        destination: offer.destination,
-        travel_date: travelDate,
-        flight_number: offer.flight_number,
-        cabin: offer.cabin,
-        paid_fare: offer.total_fare,
-        estimated_reissue_fee: 0,
-        min_savings_alert: 200,
-      });
-      setWatchedRef(offer.offer_ref);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not enroll offer");
     }
   }
 
@@ -136,19 +114,6 @@ export function MetaSearchPage() {
         </div>
       )}
 
-      {watchedRef && (
-        <div className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-800">
-          <span>Enrolled flight in Auto PNR Price Watch.</span>
-          <button
-            type="button"
-            onClick={() => navigate("/price-watch")}
-            className="font-semibold underline"
-          >
-            Open Price watch →
-          </button>
-        </div>
-      )}
-
       {data && (
         <div className="space-y-4">
           <div className="flex flex-wrap gap-2">
@@ -197,20 +162,11 @@ export function MetaSearchPage() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-4">
-                  <div className="text-right">
-                    <p className="text-lg font-bold text-slate-900">
-                      ₹{offer.total_fare.toLocaleString("en-IN")}
-                    </p>
-                    <p className="text-[11px] text-slate-400">Total comparable fare</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleWatchOffer(offer)}
-                    className="rounded-xl border border-emerald-600 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
-                  >
-                    Watch Fare
-                  </button>
+                <div className="text-right">
+                  <p className="text-lg font-bold text-slate-900">
+                    ₹{offer.total_fare.toLocaleString("en-IN")}
+                  </p>
+                  <p className="text-[11px] text-slate-400">Live comparable fare (reissue on IndiGo)</p>
                 </div>
               </div>
             ))}

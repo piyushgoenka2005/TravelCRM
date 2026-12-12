@@ -224,6 +224,8 @@ def _run_pnr_watch_check(db: Session, watch: PnrWatch) -> dict:
             old_fare=watch.paid_fare,
             new_fare=best.total_fare,
             net_savings=net_savings,
+            passenger_last_name=watch.passenger_last_name,
+            travel_date=str(watch.travel_date),
             notify_target=watch.notify_target,
         )
         db.add(
@@ -367,31 +369,14 @@ def receive_inbound_email(
     }
 
 
-@app.post("/api/v1/connectors/indigo/sync-pnrs")
-def sync_pnrs_from_main_account(db: DbSession) -> dict:
-    """Fetch PNRs strictly using the main_pnr account and enroll new watches automatically."""
-    main_conn = db.scalar(
-        select(VendorConnection).where(
-            VendorConnection.vendor_code == "indigo",
-            VendorConnection.account_role == "main_pnr",
-            VendorConnection.status == "connected",
-        )
-    )
-    if main_conn is None:
-        raise HTTPException(
-            status_code=409,
-            detail="IndiGo Booking & PNR Account is not connected. Connect it on the Suppliers page first.",
-        )
-
+def _sync_main_pnrs(db: Session, main_conn: VendorConnection) -> tuple[int, int]:
+    """Pull upcoming PNRs from the connected main IndiGo account into pnr_watches."""
     session_data = (
         decrypt_secret(main_conn.encrypted_session_data)
         if main_conn.encrypted_session_data
         else None
     )
-    try:
-        pnrs: list[PnrRecord] = CONNECTORS["indigo"].fetch_pnrs(session_data=session_data)
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    pnrs: list[PnrRecord] = CONNECTORS["indigo"].fetch_pnrs(session_data=session_data)
 
     added = 0
     for record in pnrs:
@@ -413,7 +398,30 @@ def sync_pnrs_from_main_account(db: DbSession) -> dict:
             )
             added += 1
     db.commit()
-    return {"fetched": len(pnrs), "newly_enrolled": added}
+    return len(pnrs), added
+
+
+@app.post("/api/v1/connectors/indigo/sync-pnrs")
+def sync_pnrs_from_main_account(db: DbSession) -> dict:
+    """Auto-fetch PNRs strictly using the main_pnr account and enroll new watches."""
+    main_conn = db.scalar(
+        select(VendorConnection).where(
+            VendorConnection.vendor_code == "indigo",
+            VendorConnection.account_role == "main_pnr",
+            VendorConnection.status == "connected",
+        )
+    )
+    if main_conn is None:
+        raise HTTPException(
+            status_code=409,
+            detail="IndiGo Booking & PNR Account is not connected. Connect it on the Suppliers page first.",
+        )
+
+    try:
+        fetched, added = _sync_main_pnrs(db, main_conn)
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"fetched": fetched, "newly_enrolled": added}
 
 
 @app.post("/api/v1/search/flights")
@@ -559,9 +567,25 @@ def run_due_pnr_checks(
     db: DbSession,
     x_cron_secret: str | None = Header(default=None),
 ) -> dict:
-    """Scheduled endpoint called by cron to check all active PNRs due for pricing."""
+    """Scheduled endpoint: auto-syncs main_pnr bookings and checks all due PNRs for lower fares."""
     if settings.cron_secret and x_cron_secret != settings.cron_secret:
         raise HTTPException(status_code=401, detail="Invalid cron secret")
+
+    synced_fetched = 0
+    synced_new = 0
+    sync_error: str | None = None
+    main_conn = db.scalar(
+        select(VendorConnection).where(
+            VendorConnection.vendor_code == "indigo",
+            VendorConnection.account_role == "main_pnr",
+            VendorConnection.status == "connected",
+        )
+    )
+    if main_conn is not None:
+        try:
+            synced_fetched, synced_new = _sync_main_pnrs(db, main_conn)
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            sync_error = str(exc)
 
     now = utc_now()
     today = date.today()
@@ -573,16 +597,29 @@ def run_due_pnr_checks(
         )
     ).all()
     results = [_run_pnr_watch_check(db, watch) for watch in due_watches]
-    return {"checked": len(results), "results": results}
+    return {
+        "synced_fetched": synced_fetched,
+        "synced_new": synced_new,
+        "sync_error": sync_error,
+        "checked": len(results),
+        "results": results,
+    }
 
 
 @app.get("/api/v1/alerts")
 def list_alerts(db: DbSession) -> list[dict]:
-    rows = db.scalars(select(AlertLog).order_by(desc(AlertLog.sent_at)).limit(50)).all()
+    rows = db.execute(
+        select(AlertLog, PnrWatch.passenger_last_name, PnrWatch.travel_date)
+        .join(PnrWatch, AlertLog.pnr_watch_id == PnrWatch.id)
+        .order_by(desc(AlertLog.sent_at))
+        .limit(100)
+    ).all()
     return [
         {
             "id": row.id,
             "pnr": row.pnr,
+            "passenger_last_name": pax_name or "",
+            "travel_date": str(t_date) if t_date else "",
             "route": row.route,
             "flight_number": row.flight_number,
             "vendor_code": row.vendor_code,
@@ -592,5 +629,5 @@ def list_alerts(db: DbSession) -> list[dict]:
             "channel": row.channel,
             "sent_at": row.sent_at.isoformat(),
         }
-        for row in rows
+        for row, pax_name, t_date in rows
     ]

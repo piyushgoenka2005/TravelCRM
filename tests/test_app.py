@@ -128,9 +128,26 @@ def test_meta_search_pnr_sync_alert_deduplication_and_delete() -> None:
         watch_id = watches[0]["id"]
         second_check = client.post(f"/api/v1/pnr-watches/{watch_id}/check").json()
         assert second_check["alert_sent"] is False
-        assert len(client.get("/api/v1/alerts").json()) == 1
+        alerts = client.get("/api/v1/alerts").json()
+        assert len(alerts) == 1
+        assert alerts[0]["passenger_last_name"] == "SHARMA"
+        assert alerts[0]["travel_date"] == str(travel)
 
         # Deleting the watch removes it cleanly
         del_resp = client.delete(f"/api/v1/pnr-watches/{watch_id}")
         assert del_resp.status_code == 200
         assert client.get("/api/v1/pnr-watches").json() == []
+
+
+def test_cron_auto_syncs_and_checks_without_manual_sync() -> None:
+    with TestClient(app) as client:
+        _connect_fixture_account(client, "main_pnr", "otp+main@example.com")
+        _connect_fixture_account(client, "search_pricing", "otp+pricing@example.com")
+
+        cron_resp = client.post("/api/v1/cron/check-pnrs")
+        assert cron_resp.status_code == 200
+        body = cron_resp.json()
+        assert body["synced_fetched"] == 1
+        assert body["synced_new"] == 1
+        assert body["checked"] == 1
+        assert body["results"][0]["alert_sent"] is True

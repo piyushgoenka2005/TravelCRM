@@ -5,6 +5,7 @@ import { connectIndigo, ConnectorPublic, listConnectors } from "../lib/api";
 function formatStatusLabel(status?: string): string {
   if (status === "connected") return "Connected";
   if (status === "awaiting_otp") return "Awaiting OTP";
+  if (status === "error") return "Attention Needed";
   return "Not Connected";
 }
 
@@ -122,7 +123,9 @@ export function ConnectorsPage() {
                       ? "bg-emerald-50 text-emerald-700"
                       : conn?.status === "awaiting_otp"
                         ? "bg-amber-50 text-amber-700"
-                        : "bg-slate-200/70 text-slate-600"
+                        : conn?.status === "error"
+                          ? "bg-red-50 text-red-700"
+                          : "bg-slate-200/70 text-slate-600"
                   }`}
                 >
                   {formatStatusLabel(conn?.status)}
@@ -137,6 +140,9 @@ export function ConnectorsPage() {
                   <div>
                     OTP Forwarding Email: <strong>{conn.otp_email_id}</strong>
                   </div>
+                  {conn.last_error && (
+                    <div className="pt-1 text-red-600">{conn.last_error}</div>
+                  )}
                 </div>
               )}
 
