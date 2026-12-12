@@ -5,12 +5,17 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
 
 # Node / Frontend
 node_modules/
-frontend/dist/
-frontend/.vite/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Vercel
+.vercel/
 
 # Environment & secrets
 .env
