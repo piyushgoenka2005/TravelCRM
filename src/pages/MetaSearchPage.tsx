@@ -1,18 +1,16 @@
 import { FormEvent, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { createWatch, FlightSearchResponse, searchFlights, StandardFlightResult } from "../lib/api";
+import { createPnrWatch, FlightOffer, searchFlights, SearchResponse } from "../lib/api";
 
 export function MetaSearchPage() {
   const navigate = useNavigate();
   const [origin, setOrigin] = useState("CCU");
   const [destination, setDestination] = useState("DEL");
-  const [departureDate, setDepartureDate] = useState("2026-12-20");
-  const [adults, setAdults] = useState(1);
+  const [travelDate, setTravelDate] = useState("2026-12-26");
   const [cabin, setCabin] = useState("Economy");
-  const [directOnly, setDirectOnly] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [data, setData] = useState<FlightSearchResponse | null>(null);
+  const [data, setData] = useState<SearchResponse | null>(null);
   const [watchedRef, setWatchedRef] = useState<string | null>(null);
 
   async function handleSubmit(e: FormEvent) {
@@ -24,10 +22,8 @@ export function MetaSearchPage() {
       const response = await searchFlights({
         origin: origin.trim().toUpperCase(),
         destination: destination.trim().toUpperCase(),
-        departure_date: departureDate,
-        adults,
+        travel_date: travelDate,
         cabin,
-        direct_only: directOnly,
       });
       setData(response);
     } catch (err) {
@@ -37,22 +33,23 @@ export function MetaSearchPage() {
     }
   }
 
-  async function handleWatchOffer(offer: StandardFlightResult) {
+  async function handleWatchOffer(offer: FlightOffer) {
     try {
-      await createWatch({
-        reference_label: `${offer.departure_airport}-${offer.arrival_airport} ${offer.flight_number}`,
-        origin: offer.departure_airport,
-        destination: offer.arrival_airport,
-        travel_date: departureDate,
+      await createPnrWatch({
+        pnr: `WATCH-${offer.flight_number}`,
+        passenger_last_name: "",
+        origin: offer.origin,
+        destination: offer.destination,
+        travel_date: travelDate,
         flight_number: offer.flight_number,
         cabin: offer.cabin,
-        original_fare: offer.total_fare,
-        min_drop_amount: 100,
-        interval_minutes: 180,
+        paid_fare: offer.total_fare,
+        estimated_reissue_fee: 0,
+        min_savings_alert: 200,
       });
-      setWatchedRef(offer.supplier_offer_reference);
+      setWatchedRef(offer.offer_ref);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not enroll in Price Watch");
+      setError(err instanceof Error ? err.message : "Could not enroll offer");
     }
   }
 
@@ -61,13 +58,13 @@ export function MetaSearchPage() {
       <div>
         <h2 className="text-2xl font-bold text-slate-900">Flight Meta-Search</h2>
         <p className="text-sm text-slate-600">
-          Search connected travel suppliers in parallel, compare normalized fare terms, and enroll offers into Price Watch.
+          Runs live searches on the secondary pricing account so your main PNR account stays isolated.
         </p>
       </div>
 
       <form
         onSubmit={handleSubmit}
-        className="grid gap-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:grid-cols-6"
+        className="grid gap-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:grid-cols-5"
       >
         <label className="text-xs font-medium text-slate-600">
           Origin
@@ -88,22 +85,11 @@ export function MetaSearchPage() {
           />
         </label>
         <label className="text-xs font-medium text-slate-600">
-          Departure Date
+          Travel Date
           <input
             type="date"
-            value={departureDate}
-            onChange={(e) => setDepartureDate(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-          />
-        </label>
-        <label className="text-xs font-medium text-slate-600">
-          Adults
-          <input
-            type="number"
-            min={1}
-            max={9}
-            value={adults}
-            onChange={(e) => setAdults(Number(e.target.value))}
+            value={travelDate}
+            onChange={(e) => setTravelDate(e.target.value)}
             className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
           />
         </label>
@@ -120,41 +106,32 @@ export function MetaSearchPage() {
             <option>First</option>
           </select>
         </label>
-        <div className="flex flex-col justify-between gap-2">
-          <label className="flex items-center gap-2 text-xs font-medium text-slate-600">
-            <input
-              type="checkbox"
-              checked={directOnly}
-              onChange={(e) => setDirectOnly(e.target.checked)}
-              className="rounded border-slate-300"
-            />
-            Direct flights only
-          </label>
+        <div className="flex items-end">
           <button
             type="submit"
             disabled={loading}
             className="w-full rounded-lg bg-teal-600 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
           >
-            {loading ? "Searching..." : "Compare Fares"}
+            {loading ? "Searching..." : "Search Fares"}
           </button>
         </div>
       </form>
 
       {error && (
         <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
-          {error} (Ensure FastAPI backend is running on port 8000.)
+          {error}
         </div>
       )}
 
       {watchedRef && (
         <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
-          <span>Enrolled offer in Price Watch.</span>
+          <span>Enrolled flight in Auto PNR Watch.</span>
           <button
             type="button"
             onClick={() => navigate("/price-watch")}
             className="font-semibold underline"
           >
-            View Price Watch →
+            Open PNR Watch →
           </button>
         </div>
       )}
@@ -164,7 +141,7 @@ export function MetaSearchPage() {
           <div className="flex flex-wrap gap-2">
             {data.vendor_statuses.map((vs) => (
               <span
-                key={vs.vendor_id}
+                key={vs.vendor_code}
                 className="rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700"
               >
                 {vs.vendor_name}: <strong className="text-emerald-700">{vs.status}</strong> (
@@ -177,32 +154,24 @@ export function MetaSearchPage() {
             <table className="w-full text-left text-sm">
               <thead className="bg-slate-100 text-xs font-semibold text-slate-600 uppercase">
                 <tr>
-                  <th className="px-4 py-3">Supplier</th>
+                  <th className="px-4 py-3">Airline</th>
                   <th className="px-4 py-3">Flight</th>
                   <th className="px-4 py-3">Route</th>
-                  <th className="px-4 py-3">Baggage &amp; Fare</th>
-                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Fare &amp; Baggage</th>
                   <th className="px-4 py-3 text-right">Total Fare</th>
                   <th className="px-4 py-3 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200">
                 {data.results.map((offer) => (
-                  <tr key={offer.supplier_offer_reference}>
-                    <td className="px-4 py-3 font-medium text-slate-900">{offer.vendor_name}</td>
+                  <tr key={offer.offer_ref}>
+                    <td className="px-4 py-3 font-medium text-slate-900">{offer.airline_name}</td>
+                    <td className="px-4 py-3">{offer.flight_number}</td>
                     <td className="px-4 py-3">
-                      {offer.airline} ({offer.flight_number})
-                    </td>
-                    <td className="px-4 py-3">
-                      {offer.departure_airport} → {offer.arrival_airport}
+                      {offer.origin} → {offer.destination}
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-600">
-                      {offer.fare_family ?? "Unavailable"} • {offer.baggage ?? "N/A"}
-                    </td>
-                    <td className="px-4 py-3">
-                      <span className="rounded bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-700">
-                        {offer.comparison_status}
-                      </span>
+                      {offer.fare_family ?? "Standard"} • {offer.baggage ?? "N/A"}
                     </td>
                     <td className="px-4 py-3 text-right font-bold text-slate-900">
                       ₹{offer.total_fare.toLocaleString("en-IN")}

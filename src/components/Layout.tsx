@@ -1,10 +1,11 @@
 import { ReactNode } from "react";
 import { NavLink } from "react-router-dom";
-import { Activity, PlaneTakeoff } from "lucide-react";
+import { Activity, KeyRound, PlaneTakeoff } from "lucide-react";
 
 const navItems = [
   { to: "/", label: "Flight Meta-Search", icon: PlaneTakeoff },
-  { to: "/price-watch", label: "Price Watch", icon: Activity },
+  { to: "/price-watch", label: "Auto PNR Watch", icon: Activity },
+  { to: "/connectors", label: "IndiGo Connectors", icon: KeyRound },
 ];
 
 export function Layout({ children }: { children: ReactNode }) {
@@ -13,9 +14,9 @@ export function Layout({ children }: { children: ReactNode }) {
       <aside className="w-60 shrink-0 border-r border-slate-200 bg-slate-900 text-slate-100">
         <div className="border-b border-slate-800 px-5 py-4">
           <p className="text-xs font-semibold tracking-wider text-teal-400 uppercase">
-            Flight Intelligence
+            IndiGo-First Stack
           </p>
-          <h1 className="text-lg font-bold text-white">Meta-Search &amp; Watch</h1>
+          <h1 className="text-lg font-bold text-white">Meta-Search &amp; PNR Watch</h1>
         </div>
         <nav className="space-y-1 p-3">
           {navItems.map(({ to, label, icon: Icon }) => (
@@ -41,10 +42,10 @@ export function Layout({ children }: { children: ReactNode }) {
       <div className="flex flex-1 flex-col">
         <header className="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-3.5">
           <div className="text-sm font-medium text-slate-700">
-            Unified Supplier Fare Comparison &amp; Automated Price Watch
+            Lightweight Flight Meta-Search &amp; Dual-Account PNR Monitor
           </div>
           <div className="rounded-full bg-teal-50 px-3 py-1 text-xs font-medium text-teal-700">
-            Authorised Supplier Adapters
+            IndiGo Active • Extensible to Air India / MMT
           </div>
         </header>
         <main className="flex-1 p-6">{children}</main>

@@ -7,6 +7,11 @@ venv/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
+*.db
+*.sqlite3
+
+# Data exports (contain sensitive PNR / customer PII)
+*.csv
 
 # Node / Frontend
 node_modules/

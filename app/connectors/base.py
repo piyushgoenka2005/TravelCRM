@@ -1,20 +1,64 @@
 from abc import ABC, abstractmethod
+from datetime import date, datetime
+from typing import Literal
 
-from app.schemas.common import FlightSearchRequest, StandardFlightResult
+from pydantic import BaseModel
 
 
-class BaseSupplierAdapter(ABC):
-    """Internal adapter contract for authorised travel supplier integrations."""
+class FlightOffer(BaseModel):
+    """Normalized flight offer returned by any airline/OTA connector."""
 
-    vendor_id: str
+    vendor_code: str
     vendor_name: str
+    airline_code: str
+    airline_name: str
+    flight_number: str
+    origin: str
+    destination: str
+    departure_time: datetime
+    arrival_time: datetime
+    cabin: str
+    fare_family: str | None = None
+    baggage: str | None = None
+    refundable: bool | None = None
+    total_fare: float
+    currency: str = "INR"
+    offer_ref: str
+    comparison_status: Literal["comparable", "incomplete"] = "comparable"
+
+
+class PnrRecord(BaseModel):
+    """Normalized PNR imported from a main booking account."""
+
+    pnr: str
+    passenger_last_name: str
+    airline_code: str
+    origin: str
+    destination: str
+    travel_date: date
+    flight_number: str
+    cabin: str
+    paid_fare: float
+
+
+class BaseAirlineConnector(ABC):
+    """Plugin interface so Air India, MakeMyTrip, etc. plug in as 1 file each."""
+
+    vendor_code: str
+    display_name: str
 
     @abstractmethod
-    async def search_flights(
-        self, request: FlightSearchRequest, search_id: str
-    ) -> list[StandardFlightResult]:
-        """Dispatch a search request to an authorised supplier and normalize results."""
+    def search_flights(
+        self,
+        *,
+        origin: str,
+        destination: str,
+        travel_date: date,
+        cabin: str,
+        session_data: str | None = None,
+    ) -> list[FlightOffer]:
+        """Search live fares using the dedicated search/pricing account."""
 
     @abstractmethod
-    async def health_check(self) -> bool:
-        """Check whether the supplier connection is healthy."""
+    def fetch_pnrs(self, *, session_data: str | None = None) -> list[PnrRecord]:
+        """Retrieve active PNRs from the main booking account."""

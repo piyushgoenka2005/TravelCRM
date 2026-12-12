@@ -1,99 +1,64 @@
-# Flight Meta-Search & Price Watch Platform
+# IndiGo Meta-Search & Auto PNR Price Watch
 
-Unified **Vite + React + Python FastAPI** repository structured for single-project **Vercel** deployment, focused on **multi-supplier Flight Meta-Search** and **automated Price Watch monitoring**.
+Lightweight **Vite + React + Python FastAPI** repository built for **IndiGo-first Flight Meta-Search** and **Auto PNR Price Watch** (extensible later to Air India, MakeMyTrip, etc. by adding one connector file per vendor).
 
-> **Scope Note:** Project scope has been narrowed from the full Travel CRM proposal to focus exclusively on **Flight Meta-Search** and **Price Watch**. CRM, multi-agency SaaS, reissue approval workflows, and commission/billing modules are omitted for now (see [Omitted Features](#omitted-features-for-now) below).
-
-## Tech Stack
+## Tech Stack (Minimal & Light)
 
 | Layer | Technology | Why |
 | :--- | :--- | :--- |
-| **Frontend** | **Vite + React + TypeScript + Tailwind CSS** | Lightweight SPA compiled to static assets (`dist/`) with instant HMR and typed comparison/watch tables. |
-| **Backend API** | **Python 3.11+ + FastAPI + Pydantic v2** | Async concurrency for parallel supplier API searches, strict offer normalization, and OpenAPI docs (`/docs`), exposed on Vercel via `api/index.py`. |
-| **Database** | **PostgreSQL 16 + SQLAlchemy 2 + Alembic** | Relational storage for supplier connections, Price Watch jobs, price history observations, and fare-drop alerts. |
-| **Queue & Scheduler** | **Redis 7 + Background Worker** | Queued background polling for scheduled Price Watch checks within supplier rate limits. |
-| **Hosting / Dev Infra** | **Vercel (Prod) + Docker Compose (Local)** | Unified single-repo Vercel deployment (`vercel.json`) and one-command local PostgreSQL/Redis setup. |
+| **Frontend** | **Vite + React + TypeScript + Tailwind CSS** | Lightweight SPA compiled to static files (`dist/`). |
+| **Backend API** | **Python + FastAPI** | Fast HTTP/JSON API, OpenAPI docs (`/docs`), single Vercel entrypoint (`api/index.py`). |
+| **Database** | **SQLite (local) / Neon Postgres (prod)** | Zero Docker/Alembic/Redis overhead; stores only 4 lightweight tables (`vendor_connections`, `otp_inbox`, `pnr_watches`, `alerts`). |
+| **Notifications** | **Telegram Bot / Resend Email / In-App** | Instant deduplicated price-drop alerts when net savings beat threshold. |
 
-## Unified Repository Structure (Vercel-Ready)
+## Project Layout
 
 ```text
 Travelcrm/
-├── api/
-│   └── index.py              # Vercel Python serverless entrypoint (exports FastAPI `app`)
-├── app/                      # FastAPI backend package (models, connectors, routes, worker)
-├── src/                      # Vite + React + TypeScript + Tailwind CSS frontend
-├── tests/                    # Backend pytest suite
-├── alembic/                  # Database migrations
-├── index.html                # Vite HTML entry
-├── package.json              # Frontend scripts & dependencies
-├── pyproject.toml            # Python project config, pytest & ruff settings
-├── requirements.txt          # Python runtime dependencies for Vercel
-├── vercel.json               # Routes /api/* -> FastAPI and SPA routes -> /index.html
-├── docker-compose.yml        # Local PostgreSQL 16 + Redis 7
-├── LOGS.md                   # Iteration changelog & update history
-└── Travel_CRM_System_Architecture_and_Milestone_Proposal.pdf
+├── api/index.py             # Vercel Python serverless entrypoint
+├── app/
+│   ├── main.py              # FastAPI endpoints (search, connect, OTP webhook, PNR watch, cron)
+│   ├── db.py                # 4 tables + Fernet credential encryption (SQLite or Postgres)
+│   ├── notifier.py          # Telegram / Resend Email / In-App alert sender
+│   └── connectors/
+│       ├── base.py          # Standard connector contract (for Air India, MMT, etc. later)
+│       └── indigo.py        # IndiGo connector (main_pnr vs search_pricing separation + OTP parser)
+├── src/                     # Vite + React UI (Meta-Search, Auto PNR Watch, IndiGo Connectors)
+├── tests/test_app.py        # End-to-end API tests
+├── vercel.json              # Routes /api/* -> FastAPI, SPA fallback -> /index.html
+├── requirements.txt         # Runtime Python deps for Vercel
+├── pyproject.toml           # Local Python config, pytest & ruff
+└── LOGS.md                  # Iteration changelog
 ```
 
-## Included Features (Current Scope)
+## Key Features
 
-1. **Flight Meta-Search (`/`, `POST /api/v1/search/flights`)**
-   - Unified search form (origin, destination, departure date, passengers, cabin, direct-only preference)
-   - Parallel dispatch across enabled authorised supplier adapters (`BaseSupplierAdapter`)
-   - Independent per-vendor status reporting (`ok`, `timeout`, `error`, `unsupported`)
-   - Normalized flight result structure (`StandardFlightResult`) with fare/baggage/comparison status and lowest-price ranking
-   - One-click **Watch Fare** enrollment from any search result
+1. **Dual-Account IndiGo Separation (`POST /api/v1/connectors/indigo/connect`)**
+   - `main_pnr`: Used strictly for low-frequency PNR import (`POST /api/v1/connectors/indigo/sync-pnrs`).
+   - `search_pricing`: Used for all live Meta-Search (`POST /api/v1/search/flights`) and scheduled Price Watch checks.
+2. **OTP Email Webhook (`POST /api/v1/webhooks/inbound-email`)**
+   - Receives forwarded supplier OTP emails, extracts the target `email_id` + OTP code, and completes waiting IndiGo connections automatically.
+3. **Auto PNR Watch & Alerts (`/api/v1/pnr-watches`, `POST /api/v1/cron/check-pnrs`, `GET /api/v1/alerts`)**
+   - Calculates `Paid Fare - Observed Fare - Est. Reissue Fee >= Min Net Savings` with duplicate-alert suppression.
 
-2. **Price Watch Monitoring (`/price-watch`, `/api/v1/price-watch/*`)**
-   - Enroll flights/routes with a reference fare, minimum drop threshold, and check interval
-   - Pause and resume active watches (`PATCH /api/v1/price-watch/watches/{id}/status`)
-   - On-demand and scheduled supplier fare checks (`POST /api/v1/price-watch/watches/{id}/check`)
-   - Price observation history & automatic fare-drop alert generation (`GET /api/v1/price-watch/alerts`)
+## Local Quick Start
 
-## Omitted Features (For Now)
-
-The following modules from the original full CRM architecture are **intentionally omitted** in the current codebase:
-
-* **Authentication, RBAC & User Management** (login, password reset, roles, user management, activity/audit logs)
-* **Multi-Agency SaaS / Tenancy** (`agencies`, `agency_subscriptions`, subscription plans, tenant isolation, Super Admin billing/plans)
-* **Customer CRM** (`customers`, passenger profiles, tags, follow-up reminders, duplicate warnings, CSV export)
-* **Booking & PNR Management** (`bookings`, `pnrs`, ticket/invoice document uploads, CSV booking import)
-* **Reissue Workflow & Human Approval Gate** (`reissue_cases`, `reissue_transactions`, manager approvals, airline penalty verification)
-* **Commission & Savings-Share Ledger** (`savings_ledger`, `commission_rules`, `commission_entries`, dispute/reversal tracking, agency reports)
-* **Email / Notification Delivery & Reporting Dashboards** (SMTP/email alerts, agency/platform analytics)
-
-## Quick Start (Local Development)
-
-### 1. Start PostgreSQL & Redis (optional for DB/queue work)
-```powershell
-docker compose up -d
-```
-
-### 2. Install Dependencies (Root)
 ```powershell
 cp .env.example .env
-uv sync --extra dev
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt pytest ruff uvicorn
 npm install
 ```
 
-### 3. Run API + Frontend Locally
-In terminal 1 (FastAPI on port `8000`):
+Run backend & frontend:
 ```powershell
 .\.venv\Scripts\uvicorn.exe app.main:app --reload --port 8000
-```
-In terminal 2 (Vite on port `5173`, proxies `/api` to `8000`):
-```powershell
 npm run dev
 ```
 
-### 4. Verify Tests, Linter & Production Build
+Verify tests, linter & build:
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
 .\.venv\Scripts\ruff.exe check app api tests
 npm run build
 ```
-
-## Deploying to Vercel
-
-1. Push this repository to GitHub.
-2. Import the project in Vercel with the **root directory** (`./`) — Vercel automatically detects Vite (`dist/`) from `vercel.json` and the Python FastAPI function at `api/index.py` using `requirements.txt`.
-3. Configure production environment variables (`DATABASE_URL`, `REDIS_URL`) in Vercel Project Settings when connecting managed PostgreSQL/Redis.
