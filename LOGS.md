@@ -100,3 +100,50 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
   - `npm run build` (`tsc -b && vite build`) — **Passed** (`1596` modules transformed, built `dist/` in `11.46s`).
 - **Intentionally Left Unchanged:**
   - `api/index.py` (Vercel entrypoint), `vercel.json`, `package.json`, `vite.config.ts`, `index.html`, and proposal `.tex`/`.pdf` files.
+
+---
+
+## Iteration 3 — Audit IndiGo TransactionReport and LedgerReport CSV schemas
+
+### Last update
+
+`2026-12-12 20:04 IST` · Commit: `pending (manual commit)` — `docs: log audit of IndiGo TransactionReport and LedgerReport CSV exports`
+
+### Expected change and Functioning
+
+- Inspect the two IndiGo portal CSV exports (`TransactionReport_All_*.csv` and `LedgerReport_KTCCU336_*.csv`) to evaluate whether they provide the fields required for Auto PNR Price Watch without risky live scraping of the main IndiGo account.
+- Document schema findings, data edge cases, and PII precautions without modifying application code yet.
+
+### Edits made
+
+- **Audit & Documentation (`LOGS.md`):**
+  - Appended Iteration 3 recording the schema audit of both IndiGo CSV exports (`TransactionReport` lines 1–60 of 1,113 rows; `LedgerReport` lines 1–47 of 47 rows).
+- **Verification Performed:**
+  - Inspected headers and sample rows across both CSV files directly (`read_file`); no application code was changed in this iteration.
+- **Intentionally Left Unchanged:**
+  - All `app/`, `api/`, `src/`, `tests/`, `package.json`, `pyproject.toml`, `requirements.txt`, `README.md`, and `.gitignore` files remain unchanged pending confirmation to build the `TransactionReport` importer.
+
+---
+
+## Iteration 4 — Remove sensitive CSV exports from local commit history and ignore *.csv
+
+### Last update
+
+`2026-12-12 20:13 IST` · Commit: `pending (manual commit)` — `docs: log removal of CSV reports from git history and .gitignore update`
+
+### Expected change and Functioning
+
+- Remove the accidentally committed IndiGo report CSVs (`TransactionReport_All_01Nov2026_30Nov2026_20261212101441.csv` and `LedgerReport_KTCCU336_11Dec2026_11Dec2026_20261212104611.csv`) from the unpushed local commit while preserving both files on disk.
+- Add `*.csv` to `.gitignore` so sensitive passenger/PNR exports cannot be tracked or pushed to GitHub.
+
+### Edits made
+
+- **Git Ignore & History Cleanup:**
+  - Updated `.gitignore` to add `*.csv` under `# Data exports (contain sensitive PNR / customer PII)`.
+  - Removed both `.csv` files from Git index via `git rm --cached` and amended the unpushed commit (now `3483da8`), keeping both files safely on local disk.
+- **Verification Performed:**
+  - `git log --all -- "*.csv"` — returned empty (zero `.csv` files in Git history).
+  - `git check-ignore -v` — confirmed `.gitignore:14:*.csv` ignores both report files.
+  - `git status -s` — confirmed only `LOGS.md` has pending changes.
+- **Intentionally Left Unchanged:**
+  - Both local `.csv` files remain on disk for development/parser testing; all application code in `app/`, `api/`, `src/`, and `tests/` remains unchanged.
