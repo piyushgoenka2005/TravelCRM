@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useState } from "react";
+import { KeyRound, ShieldCheck } from "lucide-react";
 import { connectIndigo, ConnectorPublic, listConnectors } from "../lib/api";
 
 export function ConnectorsPage() {
@@ -14,7 +15,7 @@ export function ConnectorsPage() {
     try {
       setConnectors(await listConnectors());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load connectors");
+      setError(err instanceof Error ? err.message : "Failed to load suppliers");
     }
   }
 
@@ -61,30 +62,36 @@ export function ConnectorsPage() {
     {
       role: "main_pnr",
       title: "Main IndiGo Account (PNR Import Only)",
-      purpose: "Used strictly for low-frequency PNR retrieval. Never used for search/price polling.",
+      purpose: "Used strictly for infrequent PNR sync. Never used for search or fare polling.",
     },
     {
       role: "search_pricing",
       title: "Secondary IndiGo Account (Search & Pricing)",
-      purpose: "Handles all Meta-Search queries and scheduled Price Watch fare checks.",
+      purpose: "Handles live Flight Meta-Search and scheduled Price Watch checks.",
     },
   ];
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-2xl font-bold text-slate-900">IndiGo Connectors &amp; OTP Webhook</h2>
-        <p className="text-sm text-slate-600">
-          Isolate PNR fetching from high-frequency pricing checks. Forward supplier OTP emails to{" "}
-          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">
-            POST /api/v1/webhooks/inbound-email
-          </code>
-          .
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-2xl font-bold text-slate-900">Suppliers &amp; IndiGo Connectors</h2>
+          <p className="mt-0.5 text-sm text-slate-500">
+            Separate your main PNR account from search/pricing traffic. Forward OTP emails to{" "}
+            <code className="rounded-md bg-slate-100 px-1.5 py-0.5 text-xs text-slate-700">
+              POST /api/v1/webhooks/inbound-email
+            </code>
+            .
+          </p>
+        </div>
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-600">
+          <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+          Extensible to Air India &amp; MakeMyTrip
+        </span>
       </div>
 
       {error && (
-        <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+        <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
           {error}
         </div>
       )}
@@ -93,11 +100,19 @@ export function ConnectorsPage() {
         {roles.map(({ role, title, purpose }) => {
           const conn = connectors.find((c) => c.account_role === role);
           return (
-            <div key={role} className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h3 className="text-base font-bold text-slate-900">{title}</h3>
-                  <p className="mt-1 text-xs text-slate-600">{purpose}</p>
+            <div
+              key={role}
+              className="rounded-2xl border border-slate-200/90 bg-slate-50/60 p-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-50 text-orange-600">
+                    <KeyRound className="h-5 w-5" />
+                  </span>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">{title}</h3>
+                    <p className="mt-1 text-xs text-slate-500">{purpose}</p>
+                  </div>
                 </div>
                 <span
                   className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
@@ -105,7 +120,7 @@ export function ConnectorsPage() {
                       ? "bg-emerald-50 text-emerald-700"
                       : conn?.status === "awaiting_otp"
                         ? "bg-amber-50 text-amber-700"
-                        : "bg-slate-100 text-slate-600"
+                        : "bg-slate-200/70 text-slate-600"
                   }`}
                 >
                   {conn?.status ?? "not_connected"}
@@ -113,7 +128,7 @@ export function ConnectorsPage() {
               </div>
 
               {conn && (
-                <div className="mt-4 space-y-1 rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
+                <div className="mt-4 space-y-1 rounded-xl border border-slate-200/80 bg-white p-3.5 text-xs text-slate-700">
                   <div>
                     Login ID: <strong>{conn.login_id}</strong>
                   </div>
@@ -126,7 +141,7 @@ export function ConnectorsPage() {
               <button
                 type="button"
                 onClick={() => openForm(role)}
-                className="mt-4 rounded-lg bg-teal-600 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-700"
+                className="mt-4 rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0]"
               >
                 {conn ? "Update Credentials" : "Connect IndiGo"}
               </button>
@@ -138,39 +153,40 @@ export function ConnectorsPage() {
       {editingRole && (
         <form
           onSubmit={handleSubmit}
-          className="space-y-4 rounded-xl border border-teal-200 bg-white p-5 shadow-xs"
+          className="space-y-4 rounded-2xl border border-indigo-200 bg-indigo-50/30 p-5"
         >
-          <h3 className="text-base font-bold text-slate-900">
-            Configure IndiGo ({editingRole === "main_pnr" ? "Main PNR Account" : "Search/Pricing Account"})
+          <h3 className="text-sm font-bold text-slate-900">
+            Configure IndiGo (
+            {editingRole === "main_pnr" ? "Main PNR Account" : "Search / Pricing Account"})
           </h3>
           <div className="grid gap-4 sm:grid-cols-3">
-            <label className="text-xs font-medium text-slate-600">
+            <label className="text-xs font-semibold text-slate-600">
               IndiGo Login ID
               <input
                 required
                 value={loginId}
                 onChange={(e) => setLoginId(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
               />
             </label>
-            <label className="text-xs font-medium text-slate-600">
+            <label className="text-xs font-semibold text-slate-600">
               Password (stored encrypted)
               <input
                 required
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
               />
             </label>
-            <label className="text-xs font-medium text-slate-600">
+            <label className="text-xs font-semibold text-slate-600">
               OTP Forwarding Email ID
               <input
                 required
                 type="email"
                 value={otpEmail}
                 onChange={(e) => setOtpEmail(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
               />
             </label>
           </div>
@@ -178,14 +194,14 @@ export function ConnectorsPage() {
             <button
               type="submit"
               disabled={saving}
-              className="rounded-lg bg-teal-600 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-700 disabled:opacity-60"
+              className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
             >
               {saving ? "Saving..." : "Save & Await OTP"}
             </button>
             <button
               type="button"
               onClick={() => setEditingRole(null)}
-              className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Cancel
             </button>

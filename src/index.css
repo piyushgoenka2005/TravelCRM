@@ -1,1 +1,6 @@
 @import "tailwindcss";
+
+body {
+  background: radial-gradient(circle at 15% 10%, #eef2ff 0%, #f6f7fb 48%, #faf5ff 100%);
+  min-height: 100vh;
+}

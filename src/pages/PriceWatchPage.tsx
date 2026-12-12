@@ -1,4 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { Activity, Check, KeyRound, Plane, RefreshCw } from "lucide-react";
 import {
   AlertItem,
   checkSinglePnr,
@@ -12,6 +14,7 @@ import {
 } from "../lib/api";
 
 export function PriceWatchPage() {
+  const navigate = useNavigate();
   const [watches, setWatches] = useState<PnrWatchItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [pnr, setPnr] = useState("XY98ZT");
@@ -80,7 +83,7 @@ export function PriceWatchPage() {
     setError(null);
     try {
       const res = await runDuePnrChecks();
-      setStatusMessage(`Checked ${res.checked} due PNR(s) using pricing account.`);
+      setStatusMessage(`Checked ${res.checked} due PNR(s) using secondary pricing account.`);
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Batch check failed");
@@ -89,126 +92,151 @@ export function PriceWatchPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-2xl font-bold text-slate-900">Auto PNR Price Watch</h2>
-          <p className="text-sm text-slate-600">
-            Import PNRs from the main account, poll prices on the secondary account, and alert on net drops.
-          </p>
+      {/* Sub-navigation Pill Strip Matching Screenshot 3 */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => navigate("/search")}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <Plane className="h-3.5 w-3.5 text-emerald-600" />
+            Flights
+          </button>
+          <div className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200/80 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-700">
+            <Activity className="h-3.5 w-3.5" />
+            Price watch
+            {alerts.length > 0 && (
+              <span className="ml-0.5 rounded-full bg-amber-400 px-1.5 py-0.2 text-[10px] font-bold text-slate-900">
+                {alerts.length}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate("/connectors")}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <KeyRound className="h-3.5 w-3.5 text-orange-500" />
+            Suppliers
+          </button>
         </div>
-        <div className="flex gap-2">
+
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={handleSyncMain}
-            className="rounded-lg border border-teal-600 px-3.5 py-2 text-xs font-semibold text-teal-700 hover:bg-teal-50"
+            className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
             Sync PNRs (Main Account)
           </button>
           <button
             type="button"
             onClick={handleRunDue}
-            className="rounded-lg bg-teal-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-700"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
           >
-            Run Due Checks Now
+            <RefreshCw className="h-3.5 w-3.5" />
+            Run Due Checks
           </button>
         </div>
       </div>
 
+      {/* Enroll PNR Form */}
       <form
         onSubmit={handleCreate}
-        className="grid gap-3 rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:grid-cols-5"
+        className="grid gap-3 rounded-2xl border border-slate-200/90 bg-slate-50/70 p-5 sm:grid-cols-5"
       >
-        <label className="text-xs font-medium text-slate-600">
+        <label className="text-xs font-semibold text-slate-600">
           PNR
           <input
             value={pnr}
             onChange={(e) => setPnr(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase"
+            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold uppercase focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
-        <label className="text-xs font-medium text-slate-600">
+        <label className="text-xs font-semibold text-slate-600">
           Last Name
           <input
             value={lastName}
             onChange={(e) => setLastName(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase"
+            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm uppercase focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
-        <label className="text-xs font-medium text-slate-600">
+        <label className="text-xs font-semibold text-slate-600">
           Origin
           <input
             value={origin}
             onChange={(e) => setOrigin(e.target.value)}
             maxLength={3}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase"
+            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm uppercase focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
-        <label className="text-xs font-medium text-slate-600">
+        <label className="text-xs font-semibold text-slate-600">
           Destination
           <input
             value={destination}
             onChange={(e) => setDestination(e.target.value)}
             maxLength={3}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase"
+            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm uppercase focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
-        <label className="text-xs font-medium text-slate-600">
+        <label className="text-xs font-semibold text-slate-600">
           Travel Date
           <input
             type="date"
             value={travelDate}
             onChange={(e) => setTravelDate(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
-        <label className="text-xs font-medium text-slate-600">
+        <label className="text-xs font-semibold text-slate-600">
           Flight #
           <input
             value={flightNumber}
             onChange={(e) => setFlightNumber(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase"
+            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm uppercase focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
-        <label className="text-xs font-medium text-slate-600">
+        <label className="text-xs font-semibold text-slate-600">
           Paid Fare (₹)
           <input
             type="number"
             value={paidFare}
             onChange={(e) => setPaidFare(Number(e.target.value))}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
-        <label className="text-xs font-medium text-slate-600">
+        <label className="text-xs font-semibold text-slate-600">
           Est. Reissue Fee (₹)
           <input
             type="number"
             value={reissueFee}
             onChange={(e) => setReissueFee(Number(e.target.value))}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
-        <label className="text-xs font-medium text-slate-600">
+        <label className="text-xs font-semibold text-slate-600">
           Min Net Savings (₹)
           <input
             type="number"
             value={minSavings}
             onChange={(e) => setMinSavings(Number(e.target.value))}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
           />
         </label>
         <div className="flex items-end gap-2">
-          <label className="flex-1 text-xs font-medium text-slate-600">
+          <label className="flex-1 text-xs font-semibold text-slate-600">
             Notify Email (opt.)
             <input
               value={notifyTarget}
               onChange={(e) => setNotifyTarget(e.target.value)}
               placeholder="agent@agency.com"
-              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
             />
           </label>
           <button
             type="submit"
-            className="rounded-lg bg-teal-600 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-700"
+            className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-sm font-semibold text-white hover:bg-[#4a3cd0]"
           >
             Enroll
           </button>
@@ -216,21 +244,22 @@ export function PriceWatchPage() {
       </form>
 
       {statusMessage && (
-        <div className="rounded-lg border border-teal-200 bg-teal-50 p-3 text-sm text-teal-800">
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
           {statusMessage}
         </div>
       )}
       {error && (
-        <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+        <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
           {error}
         </div>
       )}
 
+      {/* Monitored PNRs Table */}
       <div className="space-y-3">
-        <h3 className="text-lg font-semibold text-slate-900">Monitored PNRs ({watches.length})</h3>
-        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
+        <h3 className="text-base font-bold text-slate-900">Monitored PNRs ({watches.length})</h3>
+        <div className="overflow-hidden rounded-2xl border border-slate-200/90 bg-white">
           <table className="w-full text-left text-sm">
-            <thead className="bg-slate-100 text-xs font-semibold text-slate-600 uppercase">
+            <thead className="bg-slate-50 text-xs font-semibold text-slate-500 uppercase">
               <tr>
                 <th className="px-4 py-3">PNR</th>
                 <th className="px-4 py-3">Flight &amp; Route</th>
@@ -240,7 +269,7 @@ export function PriceWatchPage() {
                 <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200">
+            <tbody className="divide-y divide-slate-100">
               {watches.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
@@ -249,10 +278,10 @@ export function PriceWatchPage() {
                 </tr>
               ) : (
                 watches.map((w) => (
-                  <tr key={w.id}>
+                  <tr key={w.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3 font-bold text-slate-900">{w.pnr}</td>
-                    <td className="px-4 py-3">
-                      {w.flight_number} • {w.origin} → {w.destination} ({w.travel_date})
+                    <td className="px-4 py-3 text-slate-700">
+                      {w.flight_number} · {w.origin} → {w.destination} ({w.travel_date})
                     </td>
                     <td className="px-4 py-3">₹{w.paid_fare.toLocaleString("en-IN")}</td>
                     <td className="px-4 py-3">
@@ -262,7 +291,7 @@ export function PriceWatchPage() {
                     </td>
                     <td className="px-4 py-3">
                       <span
-                        className={`rounded px-2 py-0.5 text-xs font-medium ${
+                        className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
                           w.status === "active"
                             ? "bg-emerald-50 text-emerald-700"
                             : "bg-slate-100 text-slate-600"
@@ -279,7 +308,7 @@ export function PriceWatchPage() {
                           await checkSinglePnr(w.id);
                           await refresh();
                         }}
-                        className="rounded-md bg-teal-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-700 disabled:opacity-50"
+                        className="rounded-lg bg-[#5B4CE4] px-3 py-1 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-50"
                       >
                         Check Now
                       </button>
@@ -292,7 +321,7 @@ export function PriceWatchPage() {
                           );
                           await refresh();
                         }}
-                        className="rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                       >
                         {w.status === "active" ? "Pause" : "Resume"}
                       </button>
@@ -305,31 +334,49 @@ export function PriceWatchPage() {
         </div>
       </div>
 
+      {/* Price Drop Alert Cards (Screenshot 2 Card Anatomy) */}
       <div className="space-y-3">
-        <h3 className="text-lg font-semibold text-slate-900">Price Drop Alerts ({alerts.length})</h3>
+        <h3 className="text-base font-bold text-slate-900">Price Watch Alerts ({alerts.length})</h3>
         {alerts.length === 0 ? (
-          <div className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-500">
+          <div className="rounded-2xl border border-slate-200/90 bg-slate-50/60 p-5 text-sm text-slate-500">
             No price-drop alerts triggered yet.
           </div>
         ) : (
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 md:grid-cols-2">
             {alerts.map((a) => (
-              <div key={a.id} className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-bold text-emerald-900">
-                    PNR {a.pnr} ({a.route})
+              <div
+                key={a.id}
+                className="rounded-2xl border border-slate-200/90 bg-white p-4 shadow-2xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-md bg-emerald-600 px-2 py-0.5 text-xs font-bold text-white">
+                      Save ₹{a.net_savings.toLocaleString("en-IN")}
+                    </span>
+                    <span className="text-sm font-bold text-slate-900">
+                      IndiGo Airlines {a.flight_number} · {a.route.replace("-", " → ")}
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-medium text-slate-400">PNR {a.pnr}</span>
+                </div>
+
+                <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                  <span className="rounded-md bg-indigo-50 px-2 py-0.5 font-medium text-[#5B4CE4] line-through">
+                    IndiGo ₹{a.old_fare.toLocaleString("en-IN")}
                   </span>
-                  <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-xs font-semibold text-white">
-                    Net Savings ₹{a.net_savings.toLocaleString("en-IN")}
+                  <span className="text-slate-400">→</span>
+                  <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-bold text-emerald-700">
+                    IndiGo ₹{a.new_fare.toLocaleString("en-IN")}
                   </span>
                 </div>
-                <p className="mt-1 text-xs text-emerald-800">
-                  {a.flight_number} • Channel: {a.channel}
-                </p>
-                <p className="mt-2 text-sm text-emerald-900">
-                  Paid ₹{a.old_fare.toLocaleString("en-IN")} → Observed{" "}
-                  <strong>₹{a.new_fare.toLocaleString("en-IN")}</strong>
-                </p>
+
+                <div className="mt-2 flex items-center gap-2 text-[11px] text-slate-500">
+                  <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
+                    <Check className="h-3 w-3" /> Comparable fare
+                  </span>
+                  <span>·</span>
+                  <span>Channel: {a.channel}</span>
+                </div>
               </div>
             ))}
           </div>

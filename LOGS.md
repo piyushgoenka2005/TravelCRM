@@ -147,3 +147,30 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
   - `git status -s` — confirmed only `LOGS.md` has pending changes.
 - **Intentionally Left Unchanged:**
   - Both local `.csv` files remain on disk for development/parser testing; all application code in `app/`, `api/`, `src/`, and `tests/` remains unchanged.
+
+---
+
+## Iteration 5 — Redesign frontend UI to match reference screenshots (adapted to supported features only)
+
+### Last update
+
+`2026-12-12 20:33 IST` · Commit: `pending (manual commit)` — `feat: redesign frontend UI to match reference layout for meta-search and price watch`
+
+### Expected change and Functioning
+
+- Redesign the Vite + React UI to match the visual style and layout of the attached reference screenshots (soft pastel gradient backdrop, top horizontal pill navigation bar, white rounded workspace card with inner tab strip, Home greeting + Quick access tiles, and slide-over Price Watch Notifications drawer).
+- Omit all unsupported features from the UI (`Hotels`, `Tours`, `Transfers`, `Trains`, `Cruises`, `Visas`, `WhatsApp`, `Mail`, `Queries`, `CRM`, `Library`, `Wallet`, `Calendar`, `Clients`, `TripView` promo, `Skyla` AI button, and paywall lock screen).
+
+### Edits made
+
+- **Shell & Notifications Drawer (`src/index.css`, `src/components/Layout.tsx`):**
+  - Applied subtle lavender/indigo pastel backdrop gradient and clean white rounded workspace frame.
+  - Replaced dark left sidebar with top pill navigation (`Home`, `Search`, `Price watch`, `Suppliers`), unread notification badge, `INR ₹` pill, and `IndiGo Ready` indicator.
+  - Built slide-over **Notifications** drawer matching the reference alert anatomy (`Save ₹...` green badge, `IndiGo Airlines` flight & route, strikethrough old fare vs. green observed fare, `Comparable fare` tag, `Mark all read`, and `View PNR watch`).
+- **Pages (`src/pages/HomePage.tsx`, `src/pages/MetaSearchPage.tsx`, `src/pages/PriceWatchPage.tsx`, `src/pages/ConnectorsPage.tsx`, `src/App.tsx`):**
+  - Created `HomePage.tsx` with greeting header, Quick action pills, Price Watch & PNR monitor list, and 2×2 Quick access tiles (`Flight Search`, `Price watch`, `Suppliers`, `Run Checks`) plus Account Isolation card.
+  - Restyled `MetaSearchPage.tsx`, `PriceWatchPage.tsx`, and `ConnectorsPage.tsx` with the matching sub-pill strip (`Flights`, `Price watch`, `Suppliers`), light cards, `#5B4CE4` indigo primary actions, and `Save ₹...` Price Watch alert cards.
+- **Verification Performed:**
+  - `npm run build` (`tsc -b && vite build`) — **Passed** (`1597` modules transformed, built `dist/` in `8.64s`).
+- **Intentionally Left Unchanged:**
+  - Backend files (`app/`, `api/`, `tests/`), `package.json`, `vercel.json`, `.gitignore`, and `README.md`.
