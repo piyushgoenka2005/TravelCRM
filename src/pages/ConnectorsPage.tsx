@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import { KeyRound, ShieldCheck } from "lucide-react";
-import { connectIndigo, ConnectorPublic, listConnectors } from "../lib/api";
+import { connectIndigo, ConnectorPublic, listConnectors, verifyIndigoOtp } from "../lib/api";
 
 function formatStatusLabel(status?: string): string {
   if (status === "connected") return "Connected";
@@ -12,6 +12,8 @@ function formatStatusLabel(status?: string): string {
 export function ConnectorsPage() {
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
   const [editingRole, setEditingRole] = useState<"main_pnr" | "search_pricing" | null>(null);
+  const [otpRole, setOtpRole] = useState<"main_pnr" | "search_pricing" | null>(null);
+  const [otpCode, setOtpCode] = useState("");
   const [loginId, setLoginId] = useState("");
   const [password, setPassword] = useState("");
   const [otpEmail, setOtpEmail] = useState("");
@@ -36,6 +38,7 @@ export function ConnectorsPage() {
     setPassword("");
     setOtpEmail(existing?.otp_email_id ?? "");
     setEditingRole(role);
+    setOtpRole(null);
     setError(null);
   }
 
@@ -45,7 +48,7 @@ export function ConnectorsPage() {
     setSaving(true);
     setError(null);
     try {
-      await connectIndigo({
+      const updated = await connectIndigo({
         account_role: editingRole,
         login_id: loginId.trim(),
         password,
@@ -53,9 +56,34 @@ export function ConnectorsPage() {
       });
       setEditingRole(null);
       setPassword("");
+      if (updated.status !== "connected") {
+        setOtpRole(editingRole);
+        setOtpCode("");
+      }
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Connection failed");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleOtpSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!otpRole) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await verifyIndigoOtp({
+        account_role: otpRole,
+        otp_code: otpCode.trim(),
+      });
+      setOtpRole(null);
+      setOtpCode("");
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "OTP verification failed");
+      await refresh();
     } finally {
       setSaving(false);
     }
@@ -146,17 +174,79 @@ export function ConnectorsPage() {
                 </div>
               )}
 
-              <button
-                type="button"
-                onClick={() => openForm(role)}
-                className="mt-4 rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0]"
-              >
-                {conn ? "Update Credentials" : "Connect IndiGo"}
-              </button>
+              <div className="mt-4 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => openForm(role)}
+                  className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0]"
+                >
+                  {conn ? "Update Credentials" : "Connect IndiGo"}
+                </button>
+                {conn && conn.status !== "connected" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOtpRole(role);
+                      setOtpCode("");
+                      setEditingRole(null);
+                      setError(null);
+                    }}
+                    className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Enter OTP
+                  </button>
+                )}
+              </div>
             </div>
           );
         })}
       </div>
+
+      {otpRole && (
+        <form
+          onSubmit={handleOtpSubmit}
+          className="space-y-4 rounded-2xl border border-emerald-200 bg-emerald-50/40 p-5"
+        >
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">
+              Enter OTP for{" "}
+              {otpRole === "main_pnr"
+                ? "IndiGo Booking & PNR Account"
+                : "IndiGo Fare Search Account"}
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Enter the OTP received at your registered email, or forward OTP emails automatically to
+              complete verification hands-free.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="text-xs font-semibold text-slate-600">
+              OTP Code
+              <input
+                required
+                value={otpCode}
+                onChange={(e) => setOtpCode(e.target.value)}
+                placeholder="6-digit OTP"
+                className="mt-1 block w-48 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
+              />
+            </label>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+            >
+              {saving ? "Verifying..." : "Verify & Connect"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setOtpRole(null)}
+              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
 
       {editingRole && (
         <form

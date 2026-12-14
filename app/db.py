@@ -142,7 +142,7 @@ class PnrWatch(Base):
     last_notified_fare: Mapped[float | None] = mapped_column(Float)
     notify_target: Mapped[str | None] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(30), default="active")
-    interval_minutes: Mapped[int] = mapped_column(Integer, default=60)
+    interval_minutes: Mapped[int] = mapped_column(Integer, default=360)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_check_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     last_error: Mapped[str | None] = mapped_column(Text)

@@ -126,6 +126,19 @@ export async function connectIndigo(payload: {
   return res.json();
 }
 
+export async function verifyIndigoOtp(payload: {
+  account_role: "main_pnr" | "search_pricing";
+  otp_code: string;
+}): Promise<ConnectorPublic> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/verify-otp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "OTP verification failed"));
+  return res.json();
+}
+
 export async function syncMainAccountPnrs(): Promise<{ fetched: number; newly_enrolled: number }> {
   const res = await fetch(`${API_BASE}/connectors/indigo/sync-pnrs`, { method: "POST" });
   if (!res.ok) throw new Error(await readErrorMessage(res, "PNR sync failed"));

@@ -151,3 +151,27 @@ def test_cron_auto_syncs_and_checks_without_manual_sync() -> None:
         assert body["synced_new"] == 1
         assert body["checked"] == 1
         assert body["results"][0]["alert_sent"] is True
+        watches = client.get("/api/v1/pnr-watches").json()
+        assert watches[0]["interval_minutes"] == 360
+
+
+def test_manual_otp_verification_completes_connection() -> None:
+    with TestClient(app) as client:
+        conn_resp = client.post(
+            "/api/v1/connectors/indigo/connect",
+            json={
+                "account_role": "main_pnr",
+                "login_id": "agent_manual",
+                "password": "secret-password",
+                "otp_email_id": "manual@example.com",
+            },
+        )
+        assert conn_resp.status_code == 200
+        assert conn_resp.json()["status"] == "awaiting_otp"
+
+        verify_resp = client.post(
+            "/api/v1/connectors/indigo/verify-otp",
+            json={"account_role": "main_pnr", "otp_code": "123456"},
+        )
+        assert verify_resp.status_code == 200
+        assert verify_resp.json()["status"] == "connected"

@@ -281,3 +281,22 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
 - Updated `src/pages/ConnectorsPage.tsx` to surface `last_error` and `"Attention Needed"` status when supplier verification fails.
 - Updated `app/main.py` (`_sync_main_pnrs`, `POST /api/v1/cron/check-pnrs`, `GET /api/v1/alerts`) and `app/notifier.py` so scheduled cron runs automatically pull new PNRs from `main_pnr` before checking fares, and alerts/notifications include `passenger_last_name`, `travel_date`, and manual reissue instructions.
 - Updated `src/lib/api.ts` and `tests/test_app.py`; verified `pytest -v` (`5 passed`), `ruff check app api tests` (`All checks passed!`), and `npm run build` (`1600 modules transformed`, built in `9.99s`).
+
+## Iteration 13 — Switch default PNR check interval to 6h (4x daily) and add manual OTP verification
+
+### Last update
+
+`2026-12-13 17:57 IST` · Commit: `feat: set 6-hour PNR check interval and add manual OTP verification UI`
+
+### Expected change and Functioning
+
+- Change the default Price Watch check cadence from hourly (`60` minutes) to every 6 hours (`360` minutes, i.e., 4 times daily) to match agency preference and minimize supplier rate-limit exposure.
+- Support manual OTP entry directly in the Suppliers UI alongside automatic inbound-email webhook verification, while keeping `LOGS.md` updates limited to turns that change the codebase.
+
+### Edits made
+
+- Updated `app/db.py` and `app/main.py` to change default `interval_minutes` from `60` to `360` (every 6 hours / 4× daily).
+- Updated `app/main.py` to extract `_verify_and_activate_connection` and add `POST /api/v1/connectors/indigo/verify-otp` (`ConnectorOtpVerifyRequest`) for manual OTP verification.
+- Updated `src/lib/api.ts` (`verifyIndigoOtp`) and `src/pages/ConnectorsPage.tsx` to prompt for/enter the OTP code directly on non-connected supplier cards (`Enter OTP` / inline verification form).
+- Updated `src/pages/PriceWatchPage.tsx` copy to reflect the 4× daily (every 6 hours) check schedule.
+- Added `test_manual_otp_verification_completes_connection` and `interval_minutes == 360` check in `tests/test_app.py`; verified `pytest -v` (`6 passed`), `ruff check app api tests` (`All checks passed!`), and `npm run build` (`1600 modules transformed`, built in `10.52s`).

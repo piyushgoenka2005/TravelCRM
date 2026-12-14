@@ -192,9 +192,9 @@ export function PriceWatchPage() {
             Automated IndiGo PNR Sync &amp; Price Drop Monitoring
           </div>
           <p className="text-xs text-slate-500">
-            Upcoming bookings are auto-fetched from your main IndiGo portal account and tracked
-            against live fares. When a fare drops below paid price, review the PNR below and reissue
-            manually on IndiGo.
+            Upcoming bookings are auto-fetched from your main IndiGo portal account and monitored 4×
+            daily (every 6 hours). When a fare drops below paid price, review the PNR below and
+            reissue manually on IndiGo.
           </p>
         </div>
 

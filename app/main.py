@@ -57,6 +57,11 @@ class ConnectorConnectRequest(BaseModel):
     otp_email_id: str = Field(..., min_length=3, max_length=200)
 
 
+class ConnectorOtpVerifyRequest(BaseModel):
+    account_role: Literal["main_pnr", "search_pricing"]
+    otp_code: str = Field(..., min_length=4, max_length=12)
+
+
 class ConnectorPublicOut(BaseModel):
     id: str
     vendor_code: str
@@ -97,7 +102,7 @@ class PnrWatchCreateRequest(BaseModel):
     paid_fare: float = Field(..., gt=0)
     estimated_reissue_fee: float = Field(0.0, ge=0)
     min_savings_alert: float = Field(200.0, ge=0)
-    interval_minutes: int = Field(60, ge=10, le=1440)
+    interval_minutes: int = Field(360, ge=10, le=1440)
     notify_target: str | None = None
 
 
@@ -118,6 +123,26 @@ def _serialize_connection(conn: VendorConnection) -> ConnectorPublicOut:
     )
 
 
+def _verify_and_activate_connection(
+    conn: VendorConnection, connector: IndigoConnector, otp_code: str
+) -> bool:
+    """Verify credentials + OTP against IndiGo connector and save encrypted session."""
+    password = decrypt_secret(conn.encrypted_password)
+    try:
+        session_json = connector.verify_login_with_otp(
+            login_id=conn.login_id, password=password, otp_code=otp_code
+        )
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        conn.status = "error"
+        conn.last_error = str(exc)
+        return False
+    conn.encrypted_session_data = encrypt_secret(session_json)
+    conn.status = "connected"
+    conn.last_error = None
+    conn.last_verified_at = utc_now()
+    return True
+
+
 def _try_complete_connection_with_otp(
     db: Session, conn: VendorConnection, connector: IndigoConnector
 ) -> bool:
@@ -134,20 +159,9 @@ def _try_complete_connection_with_otp(
     if otp_row is None:
         return False
 
-    password = decrypt_secret(conn.encrypted_password)
-    try:
-        session_json = connector.verify_login_with_otp(
-            login_id=conn.login_id, password=password, otp_code=otp_row.otp_code
-        )
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-        conn.status = "error"
-        conn.last_error = str(exc)
+    if not _verify_and_activate_connection(conn, connector, otp_row.otp_code):
         return False
     otp_row.is_used = True
-    conn.encrypted_session_data = encrypt_secret(session_json)
-    conn.status = "connected"
-    conn.last_error = None
-    conn.last_verified_at = now
     return True
 
 
@@ -306,6 +320,36 @@ def connect_indigo(
     _try_complete_connection_with_otp(db, conn, connector)
     db.commit()
     db.refresh(conn)
+    return _serialize_connection(conn)
+
+
+@app.post("/api/v1/connectors/indigo/verify-otp", response_model=ConnectorPublicOut)
+def verify_indigo_otp_manually(
+    payload: ConnectorOtpVerifyRequest, db: DbSession
+) -> ConnectorPublicOut:
+    """Verify an IndiGo connection using an OTP code entered directly by the operator."""
+    conn = db.scalar(
+        select(VendorConnection).where(
+            VendorConnection.vendor_code == "indigo",
+            VendorConnection.account_role == payload.account_role,
+        )
+    )
+    if conn is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Save IndiGo Login ID, password, and OTP email before verifying OTP.",
+        )
+
+    connector = CONNECTORS["indigo"]
+    assert isinstance(connector, IndigoConnector)
+    ok = _verify_and_activate_connection(conn, connector, payload.otp_code.strip())
+    db.commit()
+    db.refresh(conn)
+    if not ok:
+        raise HTTPException(
+            status_code=503,
+            detail=conn.last_error or "OTP verification failed.",
+        )
     return _serialize_connection(conn)
 
 
