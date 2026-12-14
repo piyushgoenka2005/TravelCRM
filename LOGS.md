@@ -300,3 +300,48 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
 - Updated `src/lib/api.ts` (`verifyIndigoOtp`) and `src/pages/ConnectorsPage.tsx` to prompt for/enter the OTP code directly on non-connected supplier cards (`Enter OTP` / inline verification form).
 - Updated `src/pages/PriceWatchPage.tsx` copy to reflect the 4× daily (every 6 hours) check schedule.
 - Added `test_manual_otp_verification_completes_connection` and `interval_minutes == 360` check in `tests/test_app.py`; verified `pytest -v` (`6 passed`), `ruff check app api tests` (`All checks passed!`), and `npm run build` (`1600 modules transformed`, built in `10.52s`).
+
+## Iteration 14 — Create single-page Price Watch architecture diagram PDF
+
+### Last update
+
+`2026-12-14 12:47 IST` · Commit: `docs: add single-page Price Watch system architecture diagram PDF`
+
+### Expected change and Functioning
+
+- Create a single-page system architecture diagram showing the full Auto PNR Price Watch pipeline: dual-account IndiGo vault & OTP verification, 6-hour scheduled Transaction Report CSV auto-fetch for 500+ monthly bookings, route + travel date clubbing (e.g. grouping `DEL -> BOM` PNRs into 1 query), secondary-account Playwright fare polling, net reissue savings comparison with duplicate-alert suppression, and multi-channel notifications + Price Watch Dashboard for manual IndiGo reissue.
+
+### Edits made
+
+- Added `Price_Watch_Architecture.tex` (A4 landscape TikZ diagram) and compiled `Price_Watch_Architecture.pdf` (verified 1 page, `94,639` bytes via `pdflatex`).
+- Rendered and visually inspected the generated diagram (`arch-1.png` via `pdftoppm`) to verify contrast, pill styling, arrow routing, and zero text overlap across all 6 stages and the 4-table infrastructure strip.
+
+## Iteration 15 — Simplify single-page architecture diagram into non-technical client version
+
+### Last update
+
+`2026-12-14 14:08 IST` · Commit: `docs: simplify architecture diagram PDF for non-technical client review`
+
+### Expected change and Functioning
+
+- Replace dense technical jargon in `Price_Watch_Architecture.tex` / `Price_Watch_Architecture.pdf` with a clean, spacious, 4-step plain-English visual flow tailored for a non-technical travel agency client.
+
+### Edits made
+
+- Rewrote `Price_Watch_Architecture.tex` using a spacious 2×2 4-step layout (**Step 1: Connect Your Two IndiGo Accounts**, **Step 2: Auto-Fetch 500+ Monthly PNRs**, **Step 3: Club Flights by Route & Date** with the Delhi to Mumbai 18 Dec example, **Step 4: Price Drop Alert & Manual Reissue**) plus 3 plain-English summary cards (**Zero Manual Typing**, **Main Account Stays Safe**, **Only Real Savings Alerts**).
+- Recompiled `Price_Watch_Architecture.pdf` (`1 page, 55063 bytes` via `pdflatex`) and verified the rendered PNG (`arch-1.png`) for visual clarity, balance, and zero overlap.
+
+## Iteration 16 — Remove header frequency badge and bottom summary cards from architecture PDF
+
+### Last update
+
+`2026-12-14 14:22 IST` · Commit: `docs: remove footer summary cards and header frequency badge from architecture PDF`
+
+### Expected change and Functioning
+
+- Remove the `Checks 4 Times a Day` badge from the header and remove the 3 summary cards at the bottom (`Zero Manual Typing`, `Main Account Stays Safe`, `Only Real Savings Alerts`), keeping the single-page diagram focused strictly on the 4-step workflow.
+
+### Edits made
+
+- Updated `Price_Watch_Architecture.tex` to remove the header frequency badge and footer benefit strip, and adjusted vertical spacing across Steps 1–4 so the 2×2 diagram fills the A4 landscape page cleanly.
+- Recompiled `Price_Watch_Architecture.pdf` (`1 page, 53862 bytes` via `pdflatex`) and verified the rendered PNG (`arch-1.png`) visually.

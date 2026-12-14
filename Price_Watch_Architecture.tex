@@ -1,0 +1,187 @@
+\documentclass[11pt,a4paper,landscape]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=0.9cm]{geometry}
+\usepackage[scaled=0.98]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+
+\pagestyle{empty}
+
+% Clean Business Palette
+\definecolor{brandIndigo}{HTML}{5B4CE4}
+\definecolor{brandIndigoLight}{HTML}{EEF2FF}
+\definecolor{brandEmerald}{HTML}{059669}
+\definecolor{brandEmeraldLight}{HTML}{ECFDF5}
+\definecolor{brandAmber}{HTML}{D97706}
+\definecolor{brandAmberLight}{HTML}{FFFBEB}
+\definecolor{brandSky}{HTML}{0284C7}
+\definecolor{brandSkyLight}{HTML}{F0F9FF}
+\definecolor{slateDark}{HTML}{0F172A}
+\definecolor{slateBody}{HTML}{334155}
+\definecolor{slateMuted}{HTML}{64748B}
+\definecolor{borderGray}{HTML}{CBD5E1}
+\definecolor{bgSoft}{HTML}{F8FAFC}
+
+\begin{document}
+\noindent
+\begin{tikzpicture}[
+    font=\small,
+    >=Stealth,
+    stepcard/.style={
+        draw=#1!55!black!35,
+        fill=#1!6!white,
+        rounded corners=10pt,
+        line width=1.1pt,
+        inner sep=10pt,
+        align=left,
+        text=slateDark
+    },
+    innerbox/.style={
+        draw=#1!35,
+        fill=white,
+        rounded corners=7pt,
+        line width=0.7pt,
+        inner sep=9pt,
+        align=left,
+        font=\small,
+        text=slateBody
+    },
+    stepbadge/.style={
+        fill=#1,
+        rounded corners=5pt,
+        inner xsep=10pt,
+        inner ysep=4.5pt,
+        font=\small\bfseries,
+        text=white
+    },
+    flowarrow/.style={
+        ->,
+        line width=2pt,
+        color=brandIndigo,
+        shorten >=4pt,
+        shorten <=4pt
+    }
+]
+
+% Usable canvas (A4 Landscape)
+\path (0,0) rectangle (27.6, 19.0);
+
+% ==================== SIMPLE HEADER ====================
+\node[
+    fill=slateDark,
+    rounded corners=10pt,
+    minimum width=27.4cm,
+    minimum height=1.95cm,
+    anchor=north west
+] (header) at (0.1, 18.7) {};
+
+\node[anchor=west, text=white, align=left] at (0.65, 17.72) {
+    {\LARGE\bfseries How Auto PNR Price Watch Works}\\[4pt]
+    {\normalsize\color{slateMuted!45!white} Simple Overview: Automatic PNR Fetching, Smart Flight Grouping \& Fare-Drop Alerts}
+};
+
+% ==================== 2x2 LARGE CLEAN STEPS ====================
+
+% --- STEP 1 (Top Left) ---
+\node[
+    stepcard=brandSky,
+    minimum width=12.6cm,
+    minimum height=6.9cm,
+    anchor=north west
+] (s1) at (0.1, 15.95) {};
+
+\node[anchor=north west, stepbadge=brandSky] at (0.5, 15.52) {
+    STEP 1 \;\textbullet\; Connect Your Two IndiGo Accounts
+};
+
+\node[innerbox=brandSky, text width=11.35cm, anchor=north west] at (0.5, 14.35) {
+    \textbf{\color{slateDark}1. Main Booking Account} -- Safely fetches your booked tickets.\\[5pt]
+    \textbf{\color{slateDark}2. Separate Search Account} -- Checks live ticket prices.\\[8pt]
+    {\color{slateMuted}Why two accounts?} Even if IndiGo slows down price searches, your main booking account and wallet stay 100\% safe.
+};
+
+\node[innerbox=brandAmber, fill=brandAmberLight, text width=11.35cm, anchor=north west] at (0.5, 11.15) {
+    \textbf{\color{slateDark}Easy OTP Verification:} Type the OTP once, or let our email inbox read future login OTPs automatically.
+};
+
+% --- STEP 2 (Top Right) ---
+\node[
+    stepcard=brandIndigo,
+    minimum width=12.6cm,
+    minimum height=6.9cm,
+    anchor=north west
+] (s2) at (14.9, 15.95) {};
+
+\node[anchor=north west, stepbadge=brandIndigo] at (15.3, 15.52) {
+    STEP 2 \;\textbullet\; Auto-Fetch 500+ Monthly PNRs
+};
+
+\node[innerbox=brandIndigo, text width=11.35cm, anchor=north west] at (15.3, 14.35) {
+    \textbullet\ Runs automatically \textbf{every 6 hours} (4 times daily).\\[6pt]
+    \textbullet\ Downloads your booking report in \textbf{one click} -- no manual typing.\\[6pt]
+    \textbullet\ Picks up \textbf{upcoming flights only} and skips cancelled tickets.
+};
+
+\node[innerbox=brandIndigo, fill=brandIndigoLight, text width=11.35cm, anchor=north west] at (15.3, 11.15) {
+    \textbf{\color{brandIndigo}Result:} All 500+ active bookings stay updated in your Price Watch list automatically.
+};
+
+% Arrow Step 1 -> Step 2
+\draw[flowarrow] (s1.east) -- node[above, font=\small\bfseries, text=brandIndigo]{Connected} (s2.west);
+
+% --- STEP 3 (Bottom Left) ---
+\node[
+    stepcard=brandAmber,
+    minimum width=12.6cm,
+    minimum height=6.9cm,
+    anchor=north west
+] (s3) at (0.1, 7.95) {};
+
+\node[anchor=north west, stepbadge=brandAmber] at (0.5, 7.52) {
+    STEP 3 \;\textbullet\; Club Flights by Route \& Date
+};
+
+\node[innerbox=brandAmber, text width=11.35cm, anchor=north west] at (0.5, 6.35) {
+    Instead of checking 500 tickets one by one, the system \textbf{clubs all PNRs} flying the same route on the same date, then checks IndiGo's live fare once per group.
+};
+
+\node[innerbox=brandAmber, fill=brandAmberLight, text width=11.35cm, anchor=north west] at (0.5, 3.85) {
+    \textbf{\color{slateDark}Example: Delhi to Mumbai (18 Dec)}\\[4pt]
+    3 separate PNRs (\texttt{UHJY5H}, \texttt{UDP97G}, \texttt{HF3RNA})\\[3pt]
+    $\Longrightarrow$ \textbf{Checked together in 1 single IndiGo search!}
+};
+
+% --- STEP 4 (Bottom Right) ---
+\node[
+    stepcard=brandEmerald,
+    minimum width=12.6cm,
+    minimum height=6.9cm,
+    anchor=north west
+] (s4) at (14.9, 7.95) {};
+
+\node[anchor=north west, stepbadge=brandEmerald] at (15.3, 7.52) {
+    STEP 4 \;\textbullet\; Price Drop Alert \& Manual Reissue
+};
+
+\node[innerbox=brandEmerald, text width=11.35cm, anchor=north west] at (15.3, 6.35) {
+    \textbullet\ Compares \textbf{Ticket Price Paid} vs \textbf{Today's Live Price}.\\[6pt]
+    \textbullet\ Subtracts the reissue fee to confirm \textbf{real net savings}.\\[6pt]
+    \textbullet\ Shows an instant alert on your \textbf{Dashboard, Email, or Telegram}.
+};
+
+\node[innerbox=brandEmerald, fill=brandEmeraldLight, text width=11.35cm, anchor=north west] at (15.3, 3.45) {
+    \textbf{\color{brandEmerald}You Stay in Full Control:} Copy the PNR from the alert card and reissue the cheaper ticket directly on IndiGo.
+};
+
+% Connector Step 2 -> Step 3 (clean routed path)
+\draw[flowarrow, rounded corners=8pt]
+    (s2.south) -- ++(0, -0.5) -| (6.4, 7.95);
+
+% Arrow Step 3 -> Step 4
+\draw[flowarrow] (s3.east) -- node[above, font=\small\bfseries, text=brandIndigo]{Price Drop} node[below, font=\small\bfseries, text=brandIndigo]{Found} (s4.west);
+
+\end{tikzpicture}
+\end{document}
