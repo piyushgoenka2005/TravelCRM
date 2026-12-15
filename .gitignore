@@ -26,6 +26,7 @@ dist/
 .env
 .env.local
 .env.*.local
+.playwright_profiles/
 
 # LaTeX build artifacts
 *.aux

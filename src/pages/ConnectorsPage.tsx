@@ -56,9 +56,11 @@ export function ConnectorsPage() {
       });
       setEditingRole(null);
       setPassword("");
-      if (updated.status !== "connected") {
+      if (updated.status === "awaiting_otp") {
         setOtpRole(editingRole);
         setOtpCode("");
+      } else if (updated.status === "error" && updated.last_error) {
+        setError(updated.last_error);
       }
       await refresh();
     } catch (err) {

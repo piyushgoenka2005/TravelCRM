@@ -130,7 +130,10 @@ def _verify_and_activate_connection(
     password = decrypt_secret(conn.encrypted_password)
     try:
         session_json = connector.verify_login_with_otp(
-            login_id=conn.login_id, password=password, otp_code=otp_code
+            login_id=conn.login_id,
+            password=password,
+            otp_code=otp_code,
+            account_role=conn.account_role,
         )
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         conn.status = "error"
@@ -165,47 +168,10 @@ def _try_complete_connection_with_otp(
     return True
 
 
-def _run_pnr_watch_check(db: Session, watch: PnrWatch) -> dict:
-    connector = CONNECTORS.get(watch.vendor_code)
-    if connector is None:
-        raise HTTPException(status_code=400, detail=f"Unsupported connector: {watch.vendor_code}")
-
-    # Strictly use the secondary search_pricing account — never the main booking account
-    pricing_conn = db.scalar(
-        select(VendorConnection).where(
-            VendorConnection.vendor_code == watch.vendor_code,
-            VendorConnection.account_role == "search_pricing",
-            VendorConnection.status == "connected",
-        )
-    )
-    if pricing_conn is None:
-        raise HTTPException(
-            status_code=409,
-            detail="IndiGo Fare Search Account is not connected. Connect it on the Suppliers page first.",
-        )
-
-    session_data = (
-        decrypt_secret(pricing_conn.encrypted_session_data)
-        if pricing_conn and pricing_conn.encrypted_session_data
-        else None
-    )
-
-    now = utc_now()
-    try:
-        offers = connector.search_flights(
-            origin=watch.origin,
-            destination=watch.destination,
-            travel_date=watch.travel_date,
-            cabin=watch.cabin,
-            session_data=session_data,
-        )
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-        watch.last_checked_at = now
-        watch.next_check_at = now + timedelta(minutes=watch.interval_minutes)
-        watch.last_error = str(exc)
-        db.commit()
-        return {"watch_id": watch.id, "pnr": watch.pnr, "status": "error", "error": str(exc)}
-
+def _evaluate_watch_against_offers(
+    db: Session, watch: PnrWatch, offers: list[FlightOffer], now: datetime
+) -> dict:
+    """Compare one monitored PNR against fetched live offers and emit alert if cheaper."""
     matching = [
         offer
         for offer in offers
@@ -268,6 +234,51 @@ def _run_pnr_watch_check(db: Session, watch: PnrWatch) -> dict:
     }
 
 
+def _get_search_session_data(db: Session, vendor_code: str) -> str | None:
+    pricing_conn = db.scalar(
+        select(VendorConnection).where(
+            VendorConnection.vendor_code == vendor_code,
+            VendorConnection.account_role == "search_pricing",
+            VendorConnection.status == "connected",
+        )
+    )
+    if pricing_conn is None:
+        raise HTTPException(
+            status_code=409,
+            detail="IndiGo Fare Search Account is not connected. Connect it on the Suppliers page first.",
+        )
+    return (
+        decrypt_secret(pricing_conn.encrypted_session_data)
+        if pricing_conn.encrypted_session_data
+        else None
+    )
+
+
+def _run_pnr_watch_check(db: Session, watch: PnrWatch) -> dict:
+    connector = CONNECTORS.get(watch.vendor_code)
+    if connector is None:
+        raise HTTPException(status_code=400, detail=f"Unsupported connector: {watch.vendor_code}")
+
+    session_data = _get_search_session_data(db, watch.vendor_code)
+    now = utc_now()
+    try:
+        offers = connector.search_flights(
+            origin=watch.origin,
+            destination=watch.destination,
+            travel_date=watch.travel_date,
+            cabin=watch.cabin,
+            session_data=session_data,
+        )
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        watch.last_checked_at = now
+        watch.next_check_at = now + timedelta(minutes=watch.interval_minutes)
+        watch.last_error = str(exc)
+        db.commit()
+        return {"watch_id": watch.id, "pnr": watch.pnr, "status": "error", "error": str(exc)}
+
+    return _evaluate_watch_against_offers(db, watch, offers, now)
+
+
 @app.get("/")
 def root() -> dict[str, str]:
     return {"service": settings.app_name, "docs": "/docs", "health": "/api/v1/health"}
@@ -317,7 +328,29 @@ def connect_indigo(
     db.flush()
     connector = CONNECTORS["indigo"]
     assert isinstance(connector, IndigoConnector)
-    _try_complete_connection_with_otp(db, conn, connector)
+    try:
+        login_status, session_json, err_msg = connector.start_login(
+            account_role=conn.account_role,
+            login_id=conn.login_id,
+            password=payload.password,
+        )
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        conn.status = "error"
+        conn.last_error = str(exc)
+    else:
+        if login_status == "connected" and session_json:
+            conn.encrypted_session_data = encrypt_secret(session_json)
+            conn.status = "connected"
+            conn.last_error = None
+            conn.last_verified_at = utc_now()
+        elif login_status == "error":
+            conn.status = "error"
+            conn.last_error = err_msg or "IndiGo login failed."
+        else:
+            conn.status = "awaiting_otp"
+            conn.last_error = None
+            _try_complete_connection_with_otp(db, conn, connector)
+
     db.commit()
     db.refresh(conn)
     return _serialize_connection(conn)
@@ -424,7 +457,13 @@ def _sync_main_pnrs(db: Session, main_conn: VendorConnection) -> tuple[int, int]
 
     added = 0
     for record in pnrs:
-        exists = db.scalar(select(PnrWatch).where(PnrWatch.pnr == record.pnr))
+        exists = db.scalar(
+            select(PnrWatch).where(
+                PnrWatch.pnr == record.pnr,
+                PnrWatch.flight_number == record.flight_number,
+                PnrWatch.travel_date == record.travel_date,
+            )
+        )
         if exists is None:
             db.add(
                 PnrWatch(
@@ -640,11 +679,54 @@ def run_due_pnr_checks(
             PnrWatch.travel_date >= today,
         )
     ).all()
-    results = [_run_pnr_watch_check(db, watch) for watch in due_watches]
+
+    # Club active PNRs by (vendor, origin, destination, travel_date, cabin) -> 1 search per group
+    buckets: dict[tuple[str, str, str, date, str], list[PnrWatch]] = {}
+    for watch in due_watches:
+        key = (
+            watch.vendor_code,
+            watch.origin.upper(),
+            watch.destination.upper(),
+            watch.travel_date,
+            watch.cabin,
+        )
+        buckets.setdefault(key, []).append(watch)
+
+    results: list[dict] = []
+    for (vendor_code, origin, destination, travel_date, cabin), bucket_watches in buckets.items():
+        connector = CONNECTORS.get(vendor_code)
+        if connector is None:
+            raise HTTPException(status_code=400, detail=f"Unsupported connector: {vendor_code}")
+
+        session_data = _get_search_session_data(db, vendor_code)
+        try:
+            offers = connector.search_flights(
+                origin=origin,
+                destination=destination,
+                travel_date=travel_date,
+                cabin=cabin,
+                session_data=session_data,
+            )
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            err_msg = str(exc)
+            for watch in bucket_watches:
+                watch.last_checked_at = now
+                watch.next_check_at = now + timedelta(minutes=watch.interval_minutes)
+                watch.last_error = err_msg
+                results.append(
+                    {"watch_id": watch.id, "pnr": watch.pnr, "status": "error", "error": err_msg}
+                )
+            db.commit()
+            continue
+
+        for watch in bucket_watches:
+            results.append(_evaluate_watch_against_offers(db, watch, offers, now))
+
     return {
         "synced_fetched": synced_fetched,
         "synced_new": synced_new,
         "sync_error": sync_error,
+        "route_date_searches": len(buckets),
         "checked": len(results),
         "results": results,
     }

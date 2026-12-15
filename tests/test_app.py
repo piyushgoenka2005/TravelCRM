@@ -8,6 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import app.db as db_module
+from app.connectors.indigo import CONNECTORS, parse_transaction_report_csv
 from app.db import Base, settings
 from app.main import app
 
@@ -175,3 +176,84 @@ def test_manual_otp_verification_completes_connection() -> None:
         )
         assert verify_resp.status_code == 200
         assert verify_resp.json()["status"] == "connected"
+
+
+def test_transaction_report_csv_parser_handles_multi_leg_pax_and_cancellations() -> None:
+    future_1 = (date.today() + timedelta(days=10)).strftime("%d-%b-%Y 10:00:00 AM")
+    future_2 = (date.today() + timedelta(days=15)).strftime("%d-%b-%Y 06:30:00 PM")
+    past_dep = (date.today() - timedelta(days=3)).strftime("%d-%b-%Y 08:00:00 AM")
+
+    sample_csv = (
+        "RecordLocator,PaymentStatus,PaymentAmount,PaxCount,Name1,ProductClass,Total,"
+        "OtherSSRTotal,SEAT,FFWD,INFT,CNX,CXL,First Leg,First Leg Flight No,First Leg Dep Date,"
+        "Second Leg,Second Leg Flight No,Second Leg Dep Date\n"
+        f"PNR001,Approved,24000,2,Ravi Sharma,F,24000,0,1000,0,0,0,0,"
+        f"DEL-BOM, 204,{future_1},BOM-DEL,618,{future_2}\n"
+        f"PNR002,Approved,8000,1,Asha Rao,F,8000,0,0,0,0,0,0,CCU-DEL,204,{future_1},,,\n"
+        f"PNR002,Approved,-8000,1,Asha Rao,F,0,0,0,0,0,0,0,CCU-DEL,204,{future_1},,,\n"
+        f"PNR003,Approved,5000,1,Old Trip,F,5000,0,0,0,0,0,0,DEL-BOM,204,{past_dep},,,\n"
+    )
+
+    records = parse_transaction_report_csv(sample_csv)
+    assert len(records) == 2
+    assert {r.pnr for r in records} == {"PNR001"}
+    assert records[0].passenger_last_name == "SHARMA"
+    assert records[0].flight_number == "6E-204"
+    # (24000 - 1000 seat) / 2 pax / 2 legs = 5750.0 per pax per leg
+    assert records[0].paid_fare == 5750.0
+    assert records[1].origin == "BOM"
+    assert records[1].destination == "DEL"
+
+
+def test_cron_clubs_same_route_and_date_into_single_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    search_calls: list[tuple[str, str, date, str]] = []
+    orig_search = CONNECTORS["indigo"].search_flights
+
+    def _spy_search(
+        *,
+        origin: str,
+        destination: str,
+        travel_date: date,
+        cabin: str,
+        session_data: str | None = None,
+    ):
+        search_calls.append((origin, destination, travel_date, cabin))
+        return orig_search(
+            origin=origin,
+            destination=destination,
+            travel_date=travel_date,
+            cabin=cabin,
+            session_data=session_data,
+        )
+
+    monkeypatch.setattr(CONNECTORS["indigo"], "search_flights", _spy_search)
+
+    with TestClient(app) as client:
+        _connect_fixture_account(client, "search_pricing", "otp+pricing@example.com")
+        travel = str(date.today() + timedelta(days=12))
+        for pnr, flt, fare in [("CLUB01", "6E-204", 6400), ("CLUB02", "6E-618", 6950)]:
+            resp = client.post(
+                "/api/v1/pnr-watches",
+                json={
+                    "pnr": pnr,
+                    "passenger_last_name": "TEST",
+                    "origin": "DEL",
+                    "destination": "BOM",
+                    "travel_date": travel,
+                    "flight_number": flt,
+                    "cabin": "Economy",
+                    "paid_fare": fare,
+                    "estimated_reissue_fee": 300,
+                    "min_savings_alert": 200,
+                },
+            )
+            assert resp.status_code == 201
+
+        cron_resp = client.post("/api/v1/cron/check-pnrs")
+        assert cron_resp.status_code == 200
+        body = cron_resp.json()
+        assert body["route_date_searches"] == 1
+        assert body["checked"] == 2
+        assert len(search_calls) == 1

@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     resend_api_key: str = ""
     alert_from_email: str = "alerts@yourdomain.com"
     indigo_mode: str = "live"
+    indigo_portal_url: str = "https://access.goindigo.in/?linkNav=partner-login_header"
+    indigo_headless: bool = False
+    indigo_browser_channel: str = "chrome"
     cors_origins: list[str] = ["http://localhost:5173"]
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")

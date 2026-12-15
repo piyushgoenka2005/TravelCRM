@@ -345,3 +345,22 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
 
 - Updated `Price_Watch_Architecture.tex` to remove the header frequency badge and footer benefit strip, and adjusted vertical spacing across Steps 1–4 so the 2×2 diagram fills the A4 landscape page cleanly.
 - Recompiled `Price_Watch_Architecture.pdf` (`1 page, 53862 bytes` via `pdflatex`) and verified the rendered PNG (`arch-1.png`) visually.
+
+## Iteration 17 — Implement Playwright IndiGo login/OTP connector, Transaction Report parser, and route+date clubbing
+
+### Last update
+
+`2026-12-15 15:35 IST` · Commit: `feat: implement Playwright IndiGo login flow, CSV parser, and route-date batching`
+
+### Expected change and Functioning
+
+- Wire live Playwright Chrome automation to IndiGo's Travel Partner portal (`https://access.goindigo.in/?linkNav=partner-login_header`) so submitting credentials triggers a real OTP login and keeps the session alive until OTP verification completes.
+- Add a real IndiGo Transaction Report CSV parser (`parse_transaction_report_csv`) and implement `(origin, destination, travel_date, cabin)` clubbing in scheduled Price Watch checks so PNRs sharing the same route and date run a single live flight search.
+
+### Edits made
+
+- Added `playwright>=1.49.0` to `requirements.txt` and `pyproject.toml` (installed `playwright==1.66.0` in `.venv`), ignored `.playwright_profiles/` in `.gitignore`, and added `indigo_portal_url`, `indigo_headless=False`, and `indigo_browser_channel="chrome"` to `app/db.py` and `.env.example`.
+- Implemented `_PlaywrightRoleActor`, `parse_transaction_report_csv`, `IndigoConnector.start_login`, OTP submission in `verify_login_with_otp`, and `fetch_pnrs`/`search_flights` live entrypoints in `app/connectors/indigo.py`.
+- Updated `app/main.py` to invoke `connector.start_login` inside `connect_indigo`, deduplicate synced watches per `(pnr, flight_number, travel_date)`, extract shared `_evaluate_watch_against_offers` / `_get_search_session_data` helpers, and batch `POST /api/v1/cron/check-pnrs` by unique `(vendor_code, origin, destination, travel_date, cabin)` buckets.
+- Updated `src/pages/ConnectorsPage.tsx` to only prompt for OTP when `status === "awaiting_otp"` and surface `last_error` on `"error"` status.
+- Added unit tests in `tests/test_app.py` (`test_transaction_report_csv_parser_handles_multi_leg_pax_and_cancellations` and `test_cron_clubs_same_route_and_date_into_single_search`); verified `ruff check app api tests` (`All checks passed!`), `pytest -v` (`8 passed`), and `npm run build` (`built in 4.38s`).
