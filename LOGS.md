@@ -521,3 +521,35 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
   - `.\.venv\Scripts\python.exe -m pytest -v` -> `12 passed, 1 warning in 6.33s`
   - `npm run build` (`tsc -b && vite build`) -> `✓ 1601 modules transformed.`, `✓ built in 3.79s`
   - Live browser widget verification (`verify_live_widget.py` on `goindigo.in`): selected `DEL → BOM` (`2026-12-20`) and captured `144` live `FlightOffer`s cleanly; partner calendar navigation (`test_dispatch_next.py` on `access.goindigo.in`) stepped cleanly to `April 2027` (`Departure Date | 24 Apr | Saturday` verified in `verify_access_widget.py` for calendar selection).
+
+---
+
+## Iteration 24 — Run price check asynchronously with live progress and OTP resume
+
+### Last update
+
+`2026-12-16 16:21 IST` · Commit: `pending` — `feat: run price check asynchronously with live progress and OTP resume`
+
+### Expected change and Functioning
+
+- Replace the blocking `Run Price Check` call with a single-flight background monitoring job returning HTTP `202` immediately, streaming real-time progress and live table/alert updates every 2.5 seconds, prioritizing soonest travel dates first, trimming Playwright wait overhead, cleaning up stale interrupted jobs on server restart, and pausing/resuming cleanly from the exact remaining unchecked buckets whenever IndiGo requests a manual OTP mid-run.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\db.py`:
+  - Extended `JobRun` with `buckets_total`, `buckets_completed`, `current_step`, `otp_account_role`, `otp_email_id`, `otp_login_id`, and `cancel_requested`, plus SQLite additive upgrade columns in `_SQLITE_MIGRATION_COLUMNS["job_runs"]`.
+- `c:\Users\goenk\Desktop\Travelcrm\app\monitor.py`:
+  - Added `mark_interrupted_jobs`, `_resolve_resume_cutoff`, `start_async_monitoring_job`, and `cancel_monitoring_job`.
+  - Updated `run_monitoring_cycle` to support `existing_job_id`, `include_sync`, `skip_checked_since`, and `cancel_event`, sort buckets by earliest `travel_date` ascending, update per-bucket progress & `PnrWatch` rows immediately, and pause cleanly on `PortalOtpRequiredError` with OTP challenge metadata saved on `JobRun`.
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Replaced fixed 2.5s–3s sleeps after `page.goto()` in `_do_search()` with element-readiness waits (`wait_for_selector`).
+- `c:\Users\goenk\Desktop\Travelcrm\app\main.py`:
+  - Called `mark_interrupted_jobs()` inside `lifespan`, added `AsyncCheckRequest` and `_serialize_job`, and exposed `POST /api/v1/price-watch/run-async`, `GET /api/v1/jobs/{job_id}`, and `POST /api/v1/jobs/{job_id}/cancel` while keeping `POST /api/v1/cron/check-pnrs` backwards-compatible.
+- `c:\Users\goenk\Desktop\Travelcrm\src\lib\api.ts` & `c:\Users\goenk\Desktop\Travelcrm\src\pages\PriceWatchPage.tsx`:
+  - Added `startAsyncPriceCheck`, `getJobStatus`, and `cancelJobRun`, replaced blocking **Run Price Check** with instant async job launch + 2.5s live polling (`Live Fare Check Running` progress bar, **Stop** button, **Enter OTP & Resume** / **Resume Remaining** banner, and live row/alert refreshes).
+- `c:\Users\goenk\Desktop\Travelcrm\tests\test_app.py`:
+  - Added `test_async_background_job_progress_otp_resume_and_cancel` covering earliest-date ordering, live bucket counters, mid-run `awaiting_otp` pause, manual OTP verification, exact remaining-bucket resume, and job cancel.
+- Verification run (`2026-12-16 16:21`):
+  - `.\.venv\Scripts\ruff.exe check app api tests alembic` -> `All checks passed!`
+  - `.\.venv\Scripts\python.exe -m pytest -v` -> `13 passed, 1 warning in 10.17s` (isolated temporary SQLite DB with `indigo_mode="fixture"` and `ndc_mode="fixture"`)
+  - `npm run build` (`tsc -b && vite build`) -> `✓ 1601 modules transformed.`, `✓ built in 7.61s`

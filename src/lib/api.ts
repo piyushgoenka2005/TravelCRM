@@ -127,7 +127,12 @@ export interface JobRunItem {
   items_succeeded: number;
   items_failed: number;
   route_date_searches: number;
+  buckets_total: number;
+  buckets_completed: number;
+  current_step: string | null;
+  cancel_requested?: boolean;
   error_summary: string | null;
+  otp_challenge?: OtpChallenge | null;
   started_at: string;
   finished_at: string | null;
 }
@@ -357,5 +362,35 @@ export async function listAlerts(): Promise<AlertItem[]> {
 export async function listJobRuns(): Promise<JobRunItem[]> {
   const res = await fetch(`${API_BASE}/jobs`);
   if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load jobs"));
+  return res.json();
+}
+
+export async function startAsyncPriceCheck(payload?: {
+  enforce_due?: boolean;
+  include_sync?: boolean;
+  resume_job_id?: string | null;
+}): Promise<JobRunItem> {
+  const res = await fetch(`${API_BASE}/price-watch/run-async`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      enforce_due: payload?.enforce_due ?? false,
+      include_sync: payload?.include_sync ?? false,
+      resume_job_id: payload?.resume_job_id ?? null,
+    }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to start price check"));
+  return res.json();
+}
+
+export async function getJobStatus(jobId: string): Promise<JobRunItem> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load job status"));
+  return res.json();
+}
+
+export async function cancelJobRun(jobId: string): Promise<JobRunItem> {
+  const res = await fetch(`${API_BASE}/jobs/${jobId}/cancel`, { method: "POST" });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to stop price check"));
   return res.json();
 }

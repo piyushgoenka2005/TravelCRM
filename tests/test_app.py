@@ -485,3 +485,110 @@ def test_gmail_imap_otp_capture_and_auto_relogin(monkeypatch: pytest.MonkeyPatch
         assert retry_resp.status_code == 200
         assert retry_resp.json()["succeeded"] == 1
 
+
+def test_async_background_job_progress_otp_resume_and_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as py_time
+
+    from app.connectors.indigo import PortalSessionExpiredError
+
+    orig_search = CONNECTORS["indigo"].search_flights
+    visited: list[tuple[str, date]] = []
+    fail_second = {"active": True}
+
+    def _ordered_search(**kwargs):
+        visited.append((kwargs["origin"], kwargs["travel_date"]))
+        if fail_second["active"] and len(visited) == 2:
+            fail_second["active"] = False
+            raise PortalSessionExpiredError("IndiGo session signed out.")
+        return orig_search(
+            origin=kwargs["origin"],
+            destination=kwargs["destination"],
+            travel_date=kwargs["travel_date"],
+            cabin=kwargs["cabin"],
+            session_data=kwargs.get("session_data"),
+        )
+
+    monkeypatch.setattr(CONNECTORS["indigo"], "search_flights", _ordered_search)
+
+    with TestClient(app) as client:
+        _connect_fixture_account(client, "main_pnr", "agency@gmail.com")
+        later_date = date.today() + timedelta(days=25)
+        sooner_date = date.today() + timedelta(days=3)
+
+        # Enroll later date first, sooner date second — async runner must sort soonest first
+        for pnr, orig, dest, tdate in [
+            ("LATER1", "CCU", "BOM", later_date),
+            ("SOON01", "DEL", "BOM", sooner_date),
+        ]:
+            res = client.post(
+                "/api/v1/pnr-watches",
+                json={
+                    "pnr": pnr,
+                    "passenger_last_name": "TEST",
+                    "origin": orig,
+                    "destination": dest,
+                    "travel_date": str(tdate),
+                    "flight_number": "6E-204",
+                    "cabin": "Economy",
+                    "paid_fare": 6000,
+                },
+            )
+            assert res.status_code == 201
+
+        start_resp = client.post("/api/v1/price-watch/run-async", json={"enforce_due": False})
+        assert start_resp.status_code == 202
+        job_id = start_resp.json()["id"]
+
+        # Poll until paused on mid-batch OTP
+        polled = None
+        for _ in range(40):
+            polled = client.get(f"/api/v1/jobs/{job_id}").json()
+            if polled["status"] != "running":
+                break
+            py_time.sleep(0.05)
+
+        assert polled is not None
+        assert polled["status"] == "awaiting_otp"
+        assert polled["buckets_total"] == 2
+        assert polled["buckets_completed"] == 1
+        assert polled["otp_challenge"]["account_role"] == "main_pnr"
+        # Soonest departure was checked first
+        assert visited[0] == ("DEL", sooner_date)
+
+        # Verify OTP manually and resume only remaining buckets
+        v_resp = client.post(
+            "/api/v1/connectors/indigo/verify-otp",
+            json={"account_role": "main_pnr", "otp_code": "112233"},
+        )
+        assert v_resp.status_code == 200
+
+        visited.clear()
+        resume_resp = client.post(
+            "/api/v1/price-watch/run-async",
+            json={"enforce_due": False, "resume_job_id": job_id},
+        )
+        assert resume_resp.status_code == 202
+        resume_id = resume_resp.json()["id"]
+
+        resumed = None
+        for _ in range(40):
+            resumed = client.get(f"/api/v1/jobs/{resume_id}").json()
+            if resumed["status"] != "running":
+                break
+            py_time.sleep(0.05)
+
+        assert resumed is not None
+        assert resumed["status"] == "completed"
+        assert resumed["buckets_total"] == 1
+        assert resumed["buckets_completed"] == 1
+        assert resumed["items_succeeded"] == 1
+        # Already-checked SOON01 bucket was skipped; only LATER1 ran
+        assert visited == [("CCU", later_date)]
+
+        # Cancel endpoint marks completed job or non-running job cleanly
+        cancel_resp = client.post(f"/api/v1/jobs/{resume_id}/cancel")
+        assert cancel_resp.status_code == 200
+
+

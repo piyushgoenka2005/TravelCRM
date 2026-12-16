@@ -15,10 +15,12 @@ import {
 } from "lucide-react";
 import {
   AlertItem,
+  cancelJobRun,
   checkSinglePnr,
   ConnectorPublic,
   deletePnrWatch,
   FareHistoryItem,
+  getJobStatus,
   getPnrFareHistory,
   JobRunItem,
   listAlerts,
@@ -30,7 +32,7 @@ import {
   OtpChallenge,
   OtpRequiredError,
   PnrWatchItem,
-  runDuePnrChecks,
+  startAsyncPriceCheck,
   syncMainAccountPnrs,
   syncNdcPnrs,
   updatePnrWatchStatus,
@@ -73,6 +75,7 @@ export function PriceWatchPage() {
   const [historyItems, setHistoryItems] = useState<FareHistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [activeJob, setActiveJob] = useState<JobRunItem | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
@@ -92,6 +95,9 @@ export function PriceWatchPage() {
       setNdcConnections(ndc);
       setConnectors(c);
       setJobs(j);
+      if (j[0]?.status === "running") {
+        setActiveJob(j[0]);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load Price Watch data");
     }
@@ -100,6 +106,65 @@ export function PriceWatchPage() {
   useEffect(() => {
     void refresh();
   }, []);
+
+  useEffect(() => {
+    if (!activeJob || activeJob.status !== "running") return;
+    let cancelled = false;
+
+    const timer = window.setInterval(async () => {
+      try {
+        const [job, w, a] = await Promise.all([
+          getJobStatus(activeJob.id),
+          listPnrWatches(),
+          listAlerts(),
+        ]);
+        if (cancelled) return;
+        setWatches(w);
+        setAlerts(a);
+
+        if (job.status === "running") {
+          setActiveJob(job);
+          return;
+        }
+
+        setActiveJob(null);
+        await refresh();
+
+        if (job.status === "awaiting_otp" && job.otp_challenge) {
+          setOtpChallenge(job.otp_challenge);
+          setPendingRetry(() => () => startAsyncRun(job.id));
+          return;
+        }
+        if (job.status === "completed") {
+          setStatusMessage(
+            `Checked ${job.items_succeeded} active PNR(s) across ${job.buckets_total} route+date search(es).`
+          );
+        } else if (job.status === "completed_with_errors") {
+          setError(
+            `${job.items_failed} PNR check(s) failed (${job.items_succeeded} succeeded)${
+              job.error_summary ? `: ${job.error_summary}` : "."
+            }`
+          );
+        } else if (job.status === "cancelled") {
+          setStatusMessage(
+            job.current_step ??
+              `Stopped at ${job.buckets_completed}/${job.buckets_total} route+dates.`
+          );
+        } else if (job.error_summary) {
+          setError(job.error_summary);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to poll job progress");
+        }
+      }
+    }, 2500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeJob?.id, activeJob?.status]);
 
   const ndcConnected = ndcConnections.some((n) => n.status === "connected");
   const portalBookingConnected = connectors.some(
@@ -136,43 +201,40 @@ export function PriceWatchPage() {
     }
   }
 
-  async function handleRunDue() {
+  async function startAsyncRun(resumeJobId?: string | null) {
     setBusy(true);
     setError(null);
     setStatusMessage(null);
     try {
-      const res = await runDuePnrChecks();
-      const succeededCount = res.succeeded ?? res.checked;
-      const failedCount = res.failed ?? 0;
-      const parts = [`Checked ${res.checked} active PNR(s) (${succeededCount} succeeded)`];
-      if (res.route_date_searches != null) {
-        parts.push(`${res.route_date_searches} route+date search(es)`);
-      }
-      if (res.synced_fetched > 0 || res.synced_new > 0) {
-        parts.unshift(`Synced ${res.synced_fetched} PNR(s) (${res.synced_new} new)`);
-      }
-      if (failedCount > 0) {
-        setError(
-          `${failedCount} PNR check(s) failed${res.first_error ? `: ${res.first_error}` : "."}`
-        );
-      } else {
-        setStatusMessage(`${parts.join(" · ")}.`);
-      }
-      if (res.sync_error) {
-        setError((prev) =>
-          prev ? `${prev} · Sync note: ${res.sync_error}` : `Sync note: ${res.sync_error}`
-        );
-      }
-      await refresh();
+      const job = await startAsyncPriceCheck({
+        enforce_due: false,
+        include_sync: false,
+        resume_job_id: resumeJobId ?? null,
+      });
+      setActiveJob(job);
     } catch (err) {
       if (err instanceof OtpRequiredError) {
         setOtpChallenge(err.challenge);
-        setPendingRetry(() => handleRunDue);
+        setPendingRetry(() => () => startAsyncRun(resumeJobId));
         return;
       }
-      setError(err instanceof Error ? err.message : "Price check failed");
+      setError(err instanceof Error ? err.message : "Could not start price check");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleRunDue() {
+    await startAsyncRun(null);
+  }
+
+  async function handleCancelActiveJob() {
+    if (!activeJob) return;
+    try {
+      const updated = await cancelJobRun(activeJob.id);
+      setActiveJob(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to cancel running job");
     }
   }
 
@@ -281,7 +343,7 @@ export function PriceWatchPage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || activeJob?.status === "running"}
             onClick={handleSyncPnrs}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
@@ -290,12 +352,14 @@ export function PriceWatchPage() {
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || activeJob?.status === "running"}
             onClick={handleRunDue}
             className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
-            Run Price Check
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${busy || activeJob?.status === "running" ? "animate-spin" : ""}`}
+            />
+            {activeJob?.status === "running" ? "Checking Fares..." : "Run Price Check"}
           </button>
         </div>
       </div>
@@ -337,6 +401,76 @@ export function PriceWatchPage() {
           )}
         </div>
       </div>
+
+      {activeJob && activeJob.status === "running" && (
+        <div className="space-y-2.5 rounded-2xl border border-indigo-200 bg-indigo-50/50 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <div className="text-xs font-bold text-slate-900">
+                Live Fare Check Running ({activeJob.buckets_completed}/{activeJob.buckets_total}{" "}
+                route+dates)
+              </div>
+              <div className="text-xs text-slate-600">
+                {activeJob.current_step || "Preparing route searches..."} ·{" "}
+                <strong>{activeJob.items_succeeded}</strong>/{activeJob.items_total} PNRs updated
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={activeJob.cancel_requested}
+              onClick={handleCancelActiveJob}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {activeJob.cancel_requested ? "Stopping..." : "Stop"}
+            </button>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-100">
+            <div
+              className="h-full rounded-full bg-[#5B4CE4] transition-all duration-500"
+              style={{
+                width: `${
+                  activeJob.buckets_total > 0
+                    ? Math.min(
+                        100,
+                        Math.round((activeJob.buckets_completed / activeJob.buckets_total) * 100)
+                      )
+                    : 8
+                }%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {!activeJob &&
+        latestJob &&
+        (latestJob.status === "awaiting_otp" ||
+          latestJob.status === "interrupted" ||
+          latestJob.status === "cancelled") && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900">
+            <div>
+              <strong>
+                Price check paused ({latestJob.buckets_completed}/{latestJob.buckets_total}{" "}
+                route+dates finished)
+              </strong>
+              {latestJob.error_summary ? ` — ${latestJob.error_summary}` : ""}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (latestJob.status === "awaiting_otp" && latestJob.otp_challenge) {
+                  setOtpChallenge(latestJob.otp_challenge);
+                  setPendingRetry(() => () => startAsyncRun(latestJob.id));
+                } else {
+                  void startAsyncRun(latestJob.id);
+                }
+              }}
+              className="rounded-lg bg-amber-600 px-3 py-1.5 font-semibold text-white hover:bg-amber-700"
+            >
+              {latestJob.status === "awaiting_otp" ? "Enter OTP & Resume" : "Resume Remaining"}
+            </button>
+          </div>
+        )}
 
       {statusMessage && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800">

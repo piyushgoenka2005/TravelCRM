@@ -255,6 +255,13 @@ class JobRun(Base):
     items_succeeded: Mapped[int] = mapped_column(Integer, default=0)
     items_failed: Mapped[int] = mapped_column(Integer, default=0)
     route_date_searches: Mapped[int] = mapped_column(Integer, default=0)
+    buckets_total: Mapped[int] = mapped_column(Integer, default=0)
+    buckets_completed: Mapped[int] = mapped_column(Integer, default=0)
+    current_step: Mapped[str | None] = mapped_column(String(240))
+    otp_account_role: Mapped[str | None] = mapped_column(String(30))
+    otp_email_id: Mapped[str | None] = mapped_column(String(200))
+    otp_login_id: Mapped[str | None] = mapped_column(String(180))
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     error_summary: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -278,6 +285,15 @@ _SQLITE_MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "vendor_connections": (
         ("encrypted_imap_app_password", "TEXT"),
+    ),
+    "job_runs": (
+        ("buckets_total", "INTEGER DEFAULT 0"),
+        ("buckets_completed", "INTEGER DEFAULT 0"),
+        ("current_step", "VARCHAR(240)"),
+        ("otp_account_role", "VARCHAR(30)"),
+        ("otp_email_id", "VARCHAR(200)"),
+        ("otp_login_id", "VARCHAR(180)"),
+        ("cancel_requested", "BOOLEAN DEFAULT 0"),
     ),
 }
 

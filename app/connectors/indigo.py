@@ -833,11 +833,17 @@ class IndigoConnector(BaseAirlineConnector):
             page.on("response", _on_response)
             try:
                 page.goto(settings.indigo_portal_url, wait_until="domcontentloaded", timeout=30000)
-                page.wait_for_timeout(2500)
+                page.wait_for_selector(
+                    ".search-widget-form-body__from, input[name='userId']", timeout=15000
+                )
+                page.wait_for_timeout(450)
                 if not _is_portal_authenticated(page) and session_data:
                     _restore_session_storage(page, session_data)
                     page.reload(wait_until="domcontentloaded", timeout=30000)
-                    page.wait_for_timeout(3000)
+                    page.wait_for_selector(
+                        ".search-widget-form-body__from, input[name='userId']", timeout=15000
+                    )
+                    page.wait_for_timeout(450)
 
                 if not _is_portal_authenticated(page):
                     raise PortalSessionExpiredError(

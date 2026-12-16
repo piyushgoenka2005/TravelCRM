@@ -1,12 +1,15 @@
 import json
+import logging
+import threading
 import time as py_time
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.orm import Session
 
+import app.db as db_module
 from app.connectors.base import FlightOffer, PnrRecord
 from app.connectors.indigo import CONNECTORS, IndigoConnector, PortalSessionExpiredError
 from app.connectors.indigo_ndc import ndc_connector
@@ -25,6 +28,8 @@ from app.db import (
 )
 from app.imap_otp import fetch_recent_indigo_otp
 from app.notifier import send_price_drop_notification
+
+logger = logging.getLogger("monitor")
 
 IST_TZ = ZoneInfo("Asia/Kolkata")
 IST_MONITOR_HOURS = (6, 14, 22)
@@ -461,48 +466,133 @@ def fetch_live_offers_for_bucket(
     )
 
 
+_JOB_LOCK = threading.Lock()
+_ACTIVE_JOB_ID: str | None = None
+_ACTIVE_THREAD: threading.Thread | None = None
+_CANCEL_EVENTS: dict[str, threading.Event] = {}
+
+
+def mark_interrupted_jobs(db: Session) -> int:
+    """Clean up orphaned 'running' jobs left behind after a server restart."""
+    with _JOB_LOCK:
+        active_id = (
+            _ACTIVE_JOB_ID if (_ACTIVE_THREAD is not None and _ACTIVE_THREAD.is_alive()) else None
+        )
+    stale_jobs = db.scalars(select(JobRun).where(JobRun.status == "running")).all()
+    updated = 0
+    now = utc_now()
+    for job in stale_jobs:
+        if active_id and job.id == active_id:
+            continue
+        job.status = "interrupted"
+        job.current_step = "Interrupted by server restart"
+        job.error_summary = (
+            "Interrupted by server restart — click Run Price Check to resume remaining flights."
+        )
+        job.finished_at = now
+        updated += 1
+    if updated:
+        db.commit()
+    return updated
+
+
+def _resolve_resume_cutoff(db: Session, resume_job_id: str | None) -> datetime | None:
+    """Walk consecutive recent incomplete manual runs so multi-pause resumes skip completed work."""
+    if not resume_job_id:
+        return None
+    target = db.get(JobRun, resume_job_id)
+    if target is None:
+        return None
+    cutoff = target.started_at
+    window_floor = utc_now() - timedelta(hours=3)
+    recent = db.scalars(
+        select(JobRun)
+        .where(
+            JobRun.job_type == "fare_monitor",
+            JobRun.trigger == "manual",
+            JobRun.started_at >= window_floor,
+            JobRun.started_at <= target.started_at,
+        )
+        .order_by(desc(JobRun.started_at))
+        .limit(10)
+    ).all()
+    for row in recent:
+        if row.id == target.id:
+            continue
+        if row.status in ("awaiting_otp", "interrupted", "cancelled"):
+            cutoff = min(cutoff, row.started_at)
+        else:
+            break
+    return cutoff
+
+
 def run_monitoring_cycle(
-    db: Session, *, trigger: str = "manual", enforce_due: bool = True
+    db: Session,
+    *,
+    trigger: str = "manual",
+    enforce_due: bool = True,
+    include_sync: bool = True,
+    existing_job_id: str | None = None,
+    skip_checked_since: datetime | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict:
-    """Sync active PNRs, club checks by route+date+cabin+corporate, and record JobRun audit."""
-    job = JobRun(job_type="fare_monitor", trigger=trigger, status="running", started_at=utc_now())
-    db.add(job)
-    db.commit()
-    db.refresh(job)
+    """Sync active PNRs (optional), check clubbed route+date buckets, and persist live progress."""
+    if existing_job_id:
+        job = db.get(JobRun, existing_job_id)
+        if job is None:
+            raise RuntimeError(f"JobRun {existing_job_id} not found")
+    else:
+        job = JobRun(
+            job_type="fare_monitor",
+            trigger=trigger,
+            status="running",
+            current_step="Initializing price check...",
+            started_at=utc_now(),
+        )
+        db.add(job)
+        db.commit()
+        db.refresh(job)
 
     synced_fetched = 0
     synced_new = 0
     sync_error: str | None = None
 
     try:
-        ndc_conn = db.scalar(
-            select(NdcConnection)
-            .where(NdcConnection.provider == "indigo_ndc", NdcConnection.status == "connected")
-            .order_by(desc(NdcConnection.updated_at))
-        )
-        if ndc_conn is not None:
-            try:
-                synced_fetched, synced_new = sync_ndc_orders_for_conn(db, ndc_conn)
-            except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-                sync_error = str(exc)
-        elif settings.portal_fallback_enabled:
-            main_conn = db.scalar(
-                select(VendorConnection).where(
-                    VendorConnection.vendor_code == "indigo",
-                    VendorConnection.account_role == "main_pnr",
-                )
+        if include_sync:
+            job.current_step = "Syncing active PNRs from IndiGo..."
+            db.commit()
+            ndc_conn = db.scalar(
+                select(NdcConnection)
+                .where(NdcConnection.provider == "indigo_ndc", NdcConnection.status == "connected")
+                .order_by(desc(NdcConnection.updated_at))
             )
-            if is_portal_connection_usable(main_conn):
+            if ndc_conn is not None:
                 try:
-                    synced_fetched, synced_new = sync_portal_pnrs_for_conn(db, main_conn)  # type: ignore[arg-type]
-                except PortalOtpRequiredError as exc:
-                    job.status = "awaiting_otp"
-                    job.error_summary = str(exc)
-                    job.finished_at = utc_now()
-                    db.commit()
-                    raise
+                    synced_fetched, synced_new = sync_ndc_orders_for_conn(db, ndc_conn)
                 except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                     sync_error = str(exc)
+            elif settings.portal_fallback_enabled:
+                main_conn = db.scalar(
+                    select(VendorConnection).where(
+                        VendorConnection.vendor_code == "indigo",
+                        VendorConnection.account_role == "main_pnr",
+                    )
+                )
+                if is_portal_connection_usable(main_conn):
+                    try:
+                        synced_fetched, synced_new = sync_portal_pnrs_for_conn(db, main_conn)  # type: ignore[arg-type]
+                    except PortalOtpRequiredError as exc:
+                        job.status = "awaiting_otp"
+                        job.otp_account_role = exc.account_role
+                        job.otp_email_id = exc.otp_email_id
+                        job.otp_login_id = exc.login_id
+                        job.current_step = f"Awaiting OTP sent to {exc.otp_email_id}"
+                        job.error_summary = str(exc)
+                        job.finished_at = utc_now()
+                        db.commit()
+                        raise
+                    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                        sync_error = str(exc)
 
         now = utc_now()
         today = date.today()
@@ -512,6 +602,14 @@ def run_monitoring_cycle(
         )
         if enforce_due:
             stmt = stmt.where(PnrWatch.next_check_at <= now)
+        if skip_checked_since is not None:
+            stmt = stmt.where(
+                or_(
+                    PnrWatch.last_checked_at.is_(None),
+                    PnrWatch.last_checked_at < skip_checked_since,
+                    PnrWatch.last_error.is_not(None),
+                )
+            )
         due_watches = db.scalars(stmt).all()
 
         buckets: dict[tuple[str, str, date, str, str | None], list[PnrWatch]] = {}
@@ -526,12 +624,56 @@ def run_monitoring_cycle(
             )
             buckets.setdefault(key, []).append(watch)
 
+        ordered_buckets = sorted(
+            buckets.items(),
+            key=lambda item: (item[0][2], item[0][0], item[0][1]),
+        )
+
+        job.items_total = len(due_watches)
+        job.route_date_searches = len(ordered_buckets)
+        job.buckets_total = len(ordered_buckets)
+        job.buckets_completed = 0
+        job.current_step = (
+            f"Prepared {len(ordered_buckets)} route+date check(s)..."
+            if ordered_buckets
+            else "No due PNRs to check."
+        )
+        db.commit()
+
         results: list[dict] = []
         succeeded = 0
         failed = 0
         first_error: str | None = None
 
-        for (origin, destination, travel_date, cabin, corp_code), bucket_watches in buckets.items():
+        for (origin, destination, travel_date, cabin, corp_code), bucket_watches in ordered_buckets:
+            db.refresh(job)
+            if job.cancel_requested or (cancel_event is not None and cancel_event.is_set()):
+                job.status = "cancelled"
+                job.current_step = (
+                    f"Stopped at {job.buckets_completed}/{len(ordered_buckets)} route+dates."
+                )
+                job.error_summary = (
+                    f"Cancelled by user after {job.buckets_completed}/{len(ordered_buckets)} checks."
+                )
+                job.finished_at = utc_now()
+                db.commit()
+                return {
+                    "job_id": job.id,
+                    "synced_fetched": synced_fetched,
+                    "synced_new": synced_new,
+                    "sync_error": sync_error,
+                    "route_date_searches": len(ordered_buckets),
+                    "checked": len(results),
+                    "succeeded": succeeded,
+                    "failed": failed,
+                    "first_error": first_error,
+                    "cancelled": True,
+                    "results": results,
+                }
+
+            job.current_step = f"Checking {origin} → {destination} ({travel_date})"
+            db.commit()
+
             try:
                 offers = fetch_live_offers_for_bucket(
                     db,
@@ -545,8 +687,16 @@ def run_monitoring_cycle(
                 job.items_total = len(due_watches)
                 job.items_succeeded = succeeded
                 job.items_failed = failed
-                job.route_date_searches = len(buckets)
+                job.route_date_searches = len(ordered_buckets)
+                job.buckets_total = len(ordered_buckets)
                 job.status = "awaiting_otp"
+                job.otp_account_role = exc.account_role
+                job.otp_email_id = exc.otp_email_id
+                job.otp_login_id = exc.login_id
+                job.current_step = (
+                    f"Paused at {job.buckets_completed}/{len(ordered_buckets)} "
+                    f"— awaiting OTP for {exc.otp_email_id}"
+                )
                 job.error_summary = str(exc)
                 job.finished_at = utc_now()
                 db.commit()
@@ -562,6 +712,8 @@ def run_monitoring_cycle(
                     results.append(
                         {"watch_id": watch.id, "pnr": watch.pnr, "status": "error", "error": err_msg}
                     )
+                job.items_failed = failed
+                job.buckets_completed += 1
                 db.commit()
                 continue
 
@@ -573,10 +725,17 @@ def run_monitoring_cycle(
                     succeeded += 1
                 results.append(res)
 
+            job.items_succeeded = succeeded
+            job.items_failed = failed
+            job.buckets_completed += 1
+            db.commit()
+
         job.items_total = len(due_watches)
         job.items_succeeded = succeeded
         job.items_failed = failed
-        job.route_date_searches = len(buckets)
+        job.route_date_searches = len(ordered_buckets)
+        job.buckets_total = len(ordered_buckets)
+        job.current_step = f"Completed {len(ordered_buckets)}/{len(ordered_buckets)} route+dates"
         job.error_summary = first_error or sync_error
         job.status = "completed" if failed == 0 else ("completed_with_errors" if succeeded > 0 else "failed")
         job.finished_at = utc_now()
@@ -587,16 +746,108 @@ def run_monitoring_cycle(
             "synced_fetched": synced_fetched,
             "synced_new": synced_new,
             "sync_error": sync_error,
-            "route_date_searches": len(buckets),
+            "route_date_searches": len(ordered_buckets),
             "checked": len(results),
             "succeeded": succeeded,
             "failed": failed,
             "first_error": first_error,
             "results": results,
         }
+    except PortalOtpRequiredError:
+        raise
     except Exception as exc:
         job.status = "failed"
+        job.current_step = "Price check failed"
         job.error_summary = str(exc)
         job.finished_at = utc_now()
         db.commit()
         raise
+
+
+def start_async_monitoring_job(
+    db: Session,
+    *,
+    enforce_due: bool = False,
+    include_sync: bool = False,
+    resume_job_id: str | None = None,
+) -> JobRun:
+    """Start a single-flight background price check job and return immediately."""
+    global _ACTIVE_JOB_ID, _ACTIVE_THREAD
+
+    mark_interrupted_jobs(db)
+    with _JOB_LOCK:
+        if _ACTIVE_JOB_ID and _ACTIVE_THREAD is not None and _ACTIVE_THREAD.is_alive():
+            existing = db.get(JobRun, _ACTIVE_JOB_ID)
+            if existing is not None and existing.status == "running":
+                return existing
+
+        skip_since = _resolve_resume_cutoff(db, resume_job_id)
+        job = JobRun(
+            job_type="fare_monitor",
+            trigger="manual",
+            status="running",
+            current_step="Queued background price check...",
+            started_at=utc_now(),
+        )
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+
+        cancel_evt = threading.Event()
+        _CANCEL_EVENTS[job.id] = cancel_evt
+        _ACTIVE_JOB_ID = job.id
+        job_id = job.id
+
+        def _worker() -> None:
+            global _ACTIVE_JOB_ID, _ACTIVE_THREAD
+            worker_db = db_module.SessionLocal()
+            try:
+                run_monitoring_cycle(
+                    worker_db,
+                    trigger="manual",
+                    enforce_due=enforce_due,
+                    include_sync=include_sync,
+                    existing_job_id=job_id,
+                    skip_checked_since=skip_since,
+                    cancel_event=cancel_evt,
+                )
+            except PortalOtpRequiredError:
+                # Job state and OTP challenge metadata already committed cleanly.
+                logger.info("Background price check %s paused for manual OTP entry.", job_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Background price check %s ended with error: %s", job_id, exc)
+            finally:
+                worker_db.close()
+                with _JOB_LOCK:
+                    _CANCEL_EVENTS.pop(job_id, None)
+                    if _ACTIVE_JOB_ID == job_id:
+                        _ACTIVE_JOB_ID = None
+                        _ACTIVE_THREAD = None
+
+        thread = threading.Thread(target=_worker, name=f"price-watch-{job_id}", daemon=True)
+        _ACTIVE_THREAD = thread
+        thread.start()
+        return job
+
+
+def cancel_monitoring_job(db: Session, job_id: str) -> JobRun | None:
+    """Signal an active background monitoring job to stop after its current route check."""
+    job = db.get(JobRun, job_id)
+    if job is None:
+        return None
+    job.cancel_requested = True
+    evt = _CANCEL_EVENTS.get(job_id)
+    if evt is not None:
+        evt.set()
+    if job.status != "running":
+        db.commit()
+        return job
+    with _JOB_LOCK:
+        is_live = _ACTIVE_JOB_ID == job_id and _ACTIVE_THREAD is not None and _ACTIVE_THREAD.is_alive()
+    if not is_live:
+        job.status = "cancelled"
+        job.current_step = "Stopped by user"
+        job.finished_at = utc_now()
+    db.commit()
+    db.refresh(job)
+    return job

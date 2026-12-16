@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
+import app.db as db_module
 from app.connectors.base import FlightOffer
 from app.connectors.indigo import CONNECTORS, IndigoConnector, extract_otp_from_email
 from app.connectors.indigo_ndc import ndc_connector
@@ -31,10 +32,13 @@ from app.db import (
 from app.imap_otp import normalize_app_password, test_gmail_imap
 from app.monitor import (
     PortalOtpRequiredError,
+    cancel_monitoring_job,
     evaluate_watch_against_offers,
     fetch_live_offers_for_bucket,
     is_portal_connection_usable,
+    mark_interrupted_jobs,
     run_monitoring_cycle,
+    start_async_monitoring_job,
     sync_ndc_orders_for_conn,
     sync_portal_pnrs_for_conn,
     wait_and_capture_otp,
@@ -44,6 +48,8 @@ from app.monitor import (
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    with db_module.SessionLocal() as db:
+        mark_interrupted_jobs(db)
     yield
 
 
@@ -157,6 +163,41 @@ class PnrWatchCreateRequest(BaseModel):
 
 class PnrWatchStatusRequest(BaseModel):
     status: Literal["active", "paused"]
+
+
+class AsyncCheckRequest(BaseModel):
+    enforce_due: bool = False
+    include_sync: bool = False
+    resume_job_id: str | None = None
+
+
+def _serialize_job(r: JobRun) -> dict:
+    otp_challenge = None
+    if r.status == "awaiting_otp" and r.otp_account_role and r.otp_email_id:
+        otp_challenge = {
+            "account_role": r.otp_account_role,
+            "otp_email_id": r.otp_email_id,
+            "login_id": r.otp_login_id or "IndiGo",
+            "message": r.error_summary or f"Enter OTP sent to {r.otp_email_id}",
+        }
+    return {
+        "id": r.id,
+        "job_type": r.job_type,
+        "trigger": r.trigger,
+        "status": r.status,
+        "items_total": r.items_total,
+        "items_succeeded": r.items_succeeded,
+        "items_failed": r.items_failed,
+        "route_date_searches": r.route_date_searches,
+        "buckets_total": r.buckets_total,
+        "buckets_completed": r.buckets_completed,
+        "current_step": r.current_step,
+        "cancel_requested": r.cancel_requested,
+        "error_summary": r.error_summary,
+        "otp_challenge": otp_challenge,
+        "started_at": r.started_at.isoformat(),
+        "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+    }
 
 
 def _serialize_ndc_connection(conn: NdcConnection) -> NdcConnectionOut:
@@ -833,25 +874,43 @@ def run_due_pnr_checks(
         return _otp_required_response(exc)
 
 
+@app.post("/api/v1/price-watch/run-async", status_code=202)
+def start_price_watch_async(
+    db: DbSession,
+    payload: AsyncCheckRequest | None = None,
+) -> dict:
+    """Start (or resume) a non-blocking background price check job with live progress."""
+    _ensure_any_fare_source_connected(db)
+    opts = payload or AsyncCheckRequest()
+    job = start_async_monitoring_job(
+        db,
+        enforce_due=opts.enforce_due,
+        include_sync=opts.include_sync,
+        resume_job_id=opts.resume_job_id,
+    )
+    return _serialize_job(job)
+
+
 @app.get("/api/v1/jobs")
 def list_job_runs(db: DbSession) -> list[dict]:
     rows = db.scalars(select(JobRun).order_by(desc(JobRun.started_at)).limit(25)).all()
-    return [
-        {
-            "id": r.id,
-            "job_type": r.job_type,
-            "trigger": r.trigger,
-            "status": r.status,
-            "items_total": r.items_total,
-            "items_succeeded": r.items_succeeded,
-            "items_failed": r.items_failed,
-            "route_date_searches": r.route_date_searches,
-            "error_summary": r.error_summary,
-            "started_at": r.started_at.isoformat(),
-            "finished_at": r.finished_at.isoformat() if r.finished_at else None,
-        }
-        for r in rows
-    ]
+    return [_serialize_job(r) for r in rows]
+
+
+@app.get("/api/v1/jobs/{job_id}")
+def get_job_run(job_id: str, db: DbSession) -> dict:
+    job = db.get(JobRun, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return _serialize_job(job)
+
+
+@app.post("/api/v1/jobs/{job_id}/cancel")
+def cancel_job_run(job_id: str, db: DbSession) -> dict:
+    job = cancel_monitoring_job(db, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return _serialize_job(job)
 
 
 @app.get("/api/v1/alerts")
