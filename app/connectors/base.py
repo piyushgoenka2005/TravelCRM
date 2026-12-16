@@ -19,6 +19,9 @@ class FlightOffer(BaseModel):
     arrival_time: datetime
     cabin: str
     fare_family: str | None = None
+    fare_basis: str | None = None
+    corporate_code: str | None = None
+    is_corporate: bool = False
     baggage: str | None = None
     refundable: bool | None = None
     total_fare: float
@@ -28,7 +31,7 @@ class FlightOffer(BaseModel):
 
 
 class PnrRecord(BaseModel):
-    """Normalized PNR imported from a main booking account."""
+    """Normalized PNR imported from an airline NDC API or portal account."""
 
     pnr: str
     passenger_last_name: str
@@ -39,10 +42,17 @@ class PnrRecord(BaseModel):
     flight_number: str
     cabin: str
     paid_fare: float
+    source_channel: Literal["ndc_api", "portal_fallback"] = "portal_fallback"
+    ndc_order_id: str | None = None
+    fare_family: str | None = None
+    fare_basis: str | None = None
+    corporate_code: str | None = None
+    is_corporate: bool = False
+    pax_count: int = 1
 
 
 class BaseAirlineConnector(ABC):
-    """Plugin interface so Air India, MakeMyTrip, etc. plug in as 1 file each."""
+    """Plugin interface so IndiGo NDC, IndiGo Portal fallback, Air India, etc. stay modular."""
 
     vendor_code: str
     display_name: str
@@ -57,8 +67,8 @@ class BaseAirlineConnector(ABC):
         cabin: str,
         session_data: str | None = None,
     ) -> list[FlightOffer]:
-        """Search live fares using the dedicated search/pricing account."""
+        """Search live fares using the connector's pricing session/credentials."""
 
     @abstractmethod
     def fetch_pnrs(self, *, session_data: str | None = None) -> list[PnrRecord]:
-        """Retrieve active PNRs from the main booking account."""
+        """Retrieve active PNRs from the airline account or NDC channel."""

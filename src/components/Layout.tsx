@@ -256,29 +256,45 @@ export function Layout({ children }: { children: ReactNode }) {
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="rounded-md bg-emerald-600 px-2 py-0.5 text-xs font-bold text-white">
-                            Save ₹{alert.net_savings.toLocaleString("en-IN")}
+                            Drop ₹{(alert.price_difference ?? alert.net_savings).toLocaleString("en-IN")}
                           </span>
                           <span className="text-xs font-bold text-slate-900">
-                            IndiGo Airlines {alert.flight_number} · {alert.route.replace("-", " → ")}
+                            IndiGo {alert.flight_number} · {alert.route.replace("-", " → ")}
                           </span>
+                        </div>
+
+                        <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] text-slate-500">
+                          {alert.passenger_last_name && (
+                            <span>Pax: {alert.passenger_last_name}</span>
+                          )}
+                          {alert.travel_date && <span>· {alert.travel_date}</span>}
                         </div>
 
                         <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
                           <span className="rounded-md bg-indigo-50 px-2 py-0.5 font-medium text-[#5B4CE4] line-through">
-                            IndiGo ₹{alert.old_fare.toLocaleString("en-IN")}
+                            Original ₹{alert.old_fare.toLocaleString("en-IN")}
                           </span>
                           <span className="text-slate-400">→</span>
                           <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-bold text-emerald-700">
-                            IndiGo ₹{alert.new_fare.toLocaleString("en-IN")}
+                            Current ₹{alert.new_fare.toLocaleString("en-IN")}
                           </span>
                         </div>
 
-                        <div className="mt-2 flex items-center gap-2 text-[11px] text-slate-500">
+                        <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
                           <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
-                            <Check className="h-3 w-3" /> Comparable fare
+                            <Check className="h-3 w-3" /> PNR {alert.pnr}
                           </span>
                           <span>·</span>
-                          <span>PNR {alert.pnr}</span>
+                          <span>
+                            {new Date(alert.checked_at || alert.sent_at).toLocaleString("en-IN", {
+                              timeZone: "Asia/Kolkata",
+                              day: "2-digit",
+                              month: "short",
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}{" "}
+                            IST
+                          </span>
                         </div>
 
                         <button

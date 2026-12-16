@@ -17,16 +17,17 @@ def send_price_drop_notification(
     net_savings: float,
     passenger_last_name: str = "",
     travel_date: str = "",
+    checked_at: str = "",
     notify_target: str | None = None,
 ) -> str:
-    """Send alert via Telegram or Resend Email if configured; always falls back to in-app log."""
+    """Send price-drop alert via Telegram or Resend Email if configured; always logs in-app."""
     pax_part = f" | Pax: {passenger_last_name}" if passenger_last_name else ""
     date_part = f" on {travel_date}" if travel_date else ""
+    time_part = f" (Checked: {checked_at})" if checked_at else ""
     message = (
         f"Price Drop Alert — PNR {pnr}{pax_part} ({flight_number}, {route}{date_part}): "
-        f"Paid ₹{old_fare:,.0f} -> Live ₹{new_fare:,.0f} | "
-        f"Est. Net Savings: ₹{net_savings:,.0f}. "
-        f"Check live fare and reissue manually on IndiGo."
+        f"Original ₹{old_fare:,.0f} -> Current ₹{new_fare:,.0f} | "
+        f"Difference: ₹{net_savings:,.0f}{time_part}"
     )
 
     if settings.telegram_bot_token and settings.telegram_chat_id:

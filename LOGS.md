@@ -364,3 +364,160 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
 - Updated `app/main.py` to invoke `connector.start_login` inside `connect_indigo`, deduplicate synced watches per `(pnr, flight_number, travel_date)`, extract shared `_evaluate_watch_against_offers` / `_get_search_session_data` helpers, and batch `POST /api/v1/cron/check-pnrs` by unique `(vendor_code, origin, destination, travel_date, cabin)` buckets.
 - Updated `src/pages/ConnectorsPage.tsx` to only prompt for OTP when `status === "awaiting_otp"` and surface `last_error` on `"error"` status.
 - Added unit tests in `tests/test_app.py` (`test_transaction_report_csv_parser_handles_multi_leg_pax_and_cancellations` and `test_cron_clubs_same_route_and_date_into_single_search`); verified `ruff check app api tests` (`All checks passed!`), `pytest -v` (`8 passed`), and `npm run build` (`built in 4.38s`).
+
+## Iteration 18 — Run IndiGo Playwright off-screen, fix auth detection, and wire My Bookings PNR sync
+
+### Last update
+
+`2026-12-15 15:52 IST` · Commit: `fix: hide Playwright browser off-screen, capture sessionStorage, and parse My Bookings`
+
+### Expected change and Functioning
+
+- Stop Playwright from popping up a visible Chrome window in front of the user while still passing IndiGo's Akamai bot checks.
+- Fix false-positive login detection when `"Agent Bal"` appears on the logged-out page, persist `sessionStorage` alongside cookies, and fetch active PNRs from IndiGo's authenticated **My Bookings** page (`REPORT` export + `Confirmed` table) as well as **Agent Portal → Transaction Report**.
+
+### Edits made
+
+- Updated `app/db.py` (`indigo_background_window: bool = True`) and `app/connectors/indigo.py` (`_PlaywrightRoleActor`) to pass `--window-position=-32000,-32000` so Chrome runs silently off-screen without returning Akamai `Access Denied`.
+- Fixed `_is_portal_authenticated` in `app/connectors/indigo.py` to verify `"partner login"` and OTP fields are absent, added `_export_storage_json` / `_restore_session_storage` to preserve `sessionStorage` tokens alongside `storage_state`, and updated `fetch_pnrs` to load `https://access.goindigo.in/account/my-bookings.html` (`Confirmed` tab, `REPORT` CSV download, and table fallback) plus `6eagentportal.goindigo.in` fallback.
+- Verified `ruff check app api tests` (`All checks passed!`), `pytest -v` (`8 passed`), and `npm run build` (`1600 modules transformed`, built in `6.36s`).
+
+## Iteration 19 — Implement IndiGo NDC MVP price monitoring foundation, workers, corporate filtering, and UI
+
+### Last update
+
+`2026-12-15 19:46 IST` · Commit: `feat: implement IndiGo NDC API-first price monitoring MVP, Alembic schema, and 3x daily worker`
+
+### Expected change and Functioning
+
+- Implement the API-first IndiGo NDC price-monitoring MVP architecture (strictly isolated from the Playwright Agent Portal fallback): encrypted NDC API credential & token storage, proactive token renewal, corporate-fare comparable filtering, `FareHistory` tracking, `JobRun` auditing, 3× daily `Asia/Kolkata` (`06:00`, `14:00`, `22:00` IST) scheduling via `arq` + Redis, rate limiting & retries, and frontend NDC + Price Monitoring UI with zero reissue workflows.
+
+### Edits made
+
+- Added `alembic>=1.14.0`, `redis>=5.0.0`, `arq>=0.26.0`, and `tzdata>=2024.1` to `requirements.txt` and `pyproject.toml`, plus NDC/Redis env vars to `.env.example`.
+- Updated `app/db.py` (`NdcConnection`, `FareHistory`, `JobRun`, corporate/source metadata on `PnrWatch`, `checked_at`/corporate fields on `AlertLog`, 480-minute interval, and additive SQLite column upgrade helper `_ensure_sqlite_upgrade_columns`) and added Alembic (`alembic.ini`, `alembic/env.py`, `alembic/versions/0001_ndc_mvp_schema.py`).
+- Extended `app/connectors/base.py` (`FlightOffer`, `PnrRecord` corporate/NDC fields) and added `app/connectors/indigo_ndc.py` (`IndiGoNDCConnector`, distributed/local lock token refresh, exponential backoff `request_with_retry`), `app/rate_limit.py`, `app/monitor.py` (`next_ist_check_slot` for `06:00`/`14:00`/`22:00` IST, `is_offer_comparable`, `FareHistory` recording, `run_monitoring_cycle`), and `app/worker.py` (`arq` `WorkerSettings` + cron).
+- Updated `app/notifier.py` and `app/main.py` (`GET/POST /api/v1/connectors/ndc`, `/connectors/ndc/sync-pnrs`, `/pnr-watches/{id}/fare-history`, `/jobs`, and preserved isolated Agent Portal fallback endpoints).
+- Updated `src/lib/api.ts`, `src/pages/ConnectorsPage.tsx` (Primary IndiGo NDC API + isolated Agent Portal fallback), `src/pages/PriceWatchPage.tsx` (3× daily IST notice, all 8 alert fields including check time, Fare History modal, zero reissue wording), `src/components/Layout.tsx`, `src/pages/HomePage.tsx`, and `src/pages/MetaSearchPage.tsx`.
+- Expanded `tests/test_app.py` to 11 tests covering NDC sync, corporate vs. retail filtering, `FareHistory`, `JobRun`, token renewal, `429` retry, and IST schedule slots; verified `alembic upgrade head`, `ruff check app api tests alembic` (`All checks passed!`), `pytest -v` (`11 passed`), and `npm run build` (`built in 9.73s`).
+
+---
+
+## Iteration 20 — Fix Agent Portal My Report and My Bookings PNR sync detection
+
+### Last update
+
+`2026-12-16 00:56 IST` · Commit: `pending` — `fix: target My Report link and prevent silent empty PNR sync fallback`
+
+### Expected change and Functioning
+
+- Diagnose and fix why `IndiGoConnector.fetch_pnrs()` returned `0` PNRs (`"Auto-synced 0 PNR(s) from IndiGo Booking Account (0 new)."`):
+  1. Target the real Angular dashboard link `My Report` (`href='/transaction-report'`) on `6eagentportal.goindigo.in/redirect-to-agency` instead of `"Transaction Report"`, clicking it inside the loaded SPA rather than navigating directly (which redirects back to `/agency-dashboard`).
+  2. Handle the skeleton table rows (`['', '', ...]` while loading) and `<p>REPORT</p>` / `.icon-download` markup on `access.goindigo.in/account/my-bookings.html`, plus check session authentication (`_is_portal_authenticated`) to surface expiry explicitly.
+  3. Raise an explicit `RuntimeError` when authenticated but neither a Transaction Report CSV nor populated My Bookings rows can be extracted, instead of silently returning `[]`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Updated `IndiGoConnector.fetch_pnrs()` (`_do_fetch`) to verify Agent Portal session state, click `a[href='/transaction-report']` / `a:has-text('My Report')`, trigger `Search`/`Submit`/`Generate`/`Get Report` if present, and download via `Download`/`Export`/`CSV`/`.icon-download`.
+  - Updated My Bookings fallback (`https://access.goindigo.in/account/my-bookings.html`) to check `_is_portal_authenticated`, click `Confirmed`, click `REPORT`/`.icon-download`, wait up to 5×1.2s for skeleton `td` cells to populate (returning `[]` only if `"no result found"` appears), and raise an explicit `RuntimeError` rather than silently returning `[]` if extraction fails.
+- Verification run:
+  - `.\.venv\Scripts\ruff.exe check app api tests alembic` -> `All checks passed!`
+  - `.\.venv\Scripts\python.exe -m pytest -v` -> `11 passed, 1 warning in 4.92s` (run in isolated temp SQLite DB with `indigo_mode="fixture"` and `ndc_mode="fixture"`)
+  - `npm run build` (`tsc -b && vite build`) -> `✓ 1600 modules transformed.`, `✓ built in 5.34s`
+- Intentionally unchanged / limitation:
+  - Live authenticated download inside `/transaction-report` after clicking `My Report` was not tested end-to-end because the saved portal session cookie from `19:58 IST` had expired by `00:55 IST`.
+
+---
+
+## Iteration 21 — Add Gmail IMAP OTP auto-capture, auto-relogin, and live Run Price Check
+
+### Last update
+
+`2026-12-16 12:58 IST` · Commit: `pending` — `feat: add Gmail IMAP auto-OTP relogin and live portal price check`
+
+### Expected change and Functioning
+
+- Eliminate repetitive manual OTP re-entry when the IndiGo Agent Portal session expires by connecting Gmail via IMAP App Password and automatically re-authenticating in the background.
+- Make **Run Price Check** operational using the already-connected `main_pnr` Agent Portal account when a separate `search_pricing` account or IndiGo NDC API is not configured yet, and wire live IndiGo flight availability search extraction.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\imap_otp.py`:
+  - Created Gmail IMAP helper (`imap.gmail.com:993`) with `normalize_app_password`, `test_gmail_imap`, and `fetch_recent_indigo_otp` (matches recent IndiGo/OTP emails received after login initiation using `extract_otp_from_email`).
+- `c:\Users\goenk\Desktop\Travelcrm\app\db.py`:
+  - Added `VendorConnection.encrypted_imap_app_password` column and SQLite additive upgrade entry in `_SQLITE_MIGRATION_COLUMNS`.
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Added `PortalSessionExpiredError` and live `_parse_flight_search_json` mapper for IndiGo `flightsearch/v3/flight/search` responses.
+  - Replaced the placeholder `search_flights()` error with live Playwright booking-widget automation on `settings.indigo_portal_url` (`From`, `To`, calendar `[data-date]` navigation, `Search`, and JSON availability response capture) supporting explicit `account_role`.
+- `c:\Users\goenk\Desktop\Travelcrm\app\monitor.py`:
+  - Added `wait_and_capture_otp` and `auto_relogin_portal_connection` to automatically restart portal login, poll `OtpInbox` + Gmail IMAP for the fresh OTP, verify session cookies, and retry `sync_portal_pnrs_for_conn` / `fetch_live_offers_for_bucket`.
+  - Updated `_select_portal_fare_connection` to prefer `search_pricing` and fall back cleanly to `main_pnr`.
+  - Prevented advancing `next_check_at` on failed bucket checks and returned `succeeded`, `failed`, and `first_error` in `run_monitoring_cycle`.
+- `c:\Users\goenk\Desktop\Travelcrm\app\main.py`:
+  - Accepted optional `imap_app_password` on `POST /api/v1/connectors/indigo/connect` (validating Gmail IMAP login before encrypted save, polling IMAP during initial connect, and exposing `imap_auto_otp` on `ConnectorPublicOut`).
+  - Allowed `main_pnr` fallback in `_ensure_any_fare_source_connected`, exposed `last_error` on `GET /api/v1/pnr-watches`, and added `enforce_due` query support on `POST /api/v1/cron/check-pnrs`.
+- `c:\Users\goenk\Desktop\Travelcrm\src\lib\api.ts`, `src\pages\ConnectorsPage.tsx`, `src\pages\PriceWatchPage.tsx`:
+  - Added `Gmail App Password (for Auto-OTP)` input and `Auto-OTP Active` status pill on **Suppliers**, updated manual **Run Price Check** to call `enforce_due=false`, and surfaced bucket failures and per-PNR `last_error` in **Price Watch**.
+- `c:\Users\goenk\Desktop\Travelcrm\tests\test_app.py`:
+  - Added `test_gmail_imap_otp_capture_and_auto_relogin` covering mocked Gmail IMAP OTP extraction and transparent re-login + `main_pnr` fallback on `PortalSessionExpiredError`.
+- Verification run (`2026-12-16 12:58`):
+  - `.\.venv\Scripts\ruff.exe check app api tests alembic` -> `All checks passed!`
+  - `.\.venv\Scripts\python.exe -m pytest -v` -> `12 passed, 1 warning in 7.37s` (isolated temporary SQLite DB with `indigo_mode="fixture"` and `ndc_mode="fixture"`)
+  - `npm run build` (`tsc -b && vite build`) -> `✓ 1600 modules transformed.`, `✓ built in 8.67s`
+- Intentionally unchanged / live caveat:
+  - `fetch_pnrs()` scope was left unchanged on the Agent Portal fallback path; live Gmail IMAP OTP re-login and live `search_flights()` against an active signed-in session await end-to-end confirmation after entering your Gmail App Password in Suppliers.
+
+---
+
+## Iteration 22 — Add on-demand manual OTP modal dialog on expired portal session
+
+### Last update
+
+`2026-12-16 15:10 IST` · Commit: `pending` — `feat: prompt inline OTP dialog on session expiry and auto-retry action`
+
+### Expected change and Functioning
+
+- Until a Gmail App Password is configured, automatically trigger a fresh IndiGo portal login whenever a session expires during **Sync PNRs**, **Run Price Check**, **Check Now**, or **Search Fares**, and pop open an inline OTP dialog box right on the active page so the user can enter the OTP once without visiting **Suppliers** or re-entering their password—then automatically verify and retry the action.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\monitor.py`:
+  - Added `PortalOtpRequiredError` and `is_portal_connection_usable`, updated `wait_and_capture_otp` to skip 75s IMAP polling when no Gmail App Password is configured, and stopped `run_monitoring_cycle` immediately on Bucket #1 `PortalOtpRequiredError` (marking `job.status = "awaiting_otp"`) so IndiGo sends only a single OTP email instead of retrying across every bucket.
+- `c:\Users\goenk\Desktop\Travelcrm\app\main.py`:
+  - Returned structured HTTP `409` JSON (`otp_required: true`, `account_role`, `otp_email_id`, `login_id`, `detail`) from `sync-pnrs`, `search/flights`, `pnr-watches/{id}/check`, and `cron/check-pnrs` when `PortalOtpRequiredError` occurs.
+  - Added `POST /api/v1/connectors/indigo/retrigger-otp` to re-send an OTP using saved credentials, and used `is_portal_connection_usable` in `_ensure_any_fare_source_connected` and `sync_pnrs_from_main_account`.
+- `c:\Users\goenk\Desktop\Travelcrm\src\lib\api.ts` & `c:\Users\goenk\Desktop\Travelcrm\src\components\OtpPromptModal.tsx`:
+  - Added `OtpRequiredError`, `retriggerIndigoOtp`, and a reusable **Enter IndiGo Verification OTP** modal dialog (`Verify & Continue`, `Resend OTP`, `Cancel`).
+- `c:\Users\goenk\Desktop\Travelcrm\src\pages\PriceWatchPage.tsx` & `c:\Users\goenk\Desktop\Travelcrm\src\pages\MetaSearchPage.tsx`:
+  - Caught `OtpRequiredError` on **Sync PNRs**, **Run Price Check**, **Check Now**, and **Search Fares**, opening the OTP modal directly in place and automatically re-running the interrupted action after verification.
+- `c:\Users\goenk\Desktop\Travelcrm\tests\test_app.py`:
+  - Extended `test_gmail_imap_otp_capture_and_auto_relogin` to verify HTTP `409` `otp_required` prompt, `retrigger-otp`, `verify-otp`, and automatic retry recovery.
+- Verification run (`2026-12-16 15:10`):
+  - `.\.venv\Scripts\ruff.exe check app api tests alembic` -> `All checks passed!`
+  - `.\.venv\Scripts\python.exe -m pytest -v` -> `12 passed, 1 warning in 15.21s` (isolated temporary SQLite DB with `indigo_mode="fixture"` and `ndc_mode="fixture"`)
+  - `npm run build` (`tsc -b && vite build`) -> `✓ 1601 modules transformed.`, `✓ built in 19.01s`
+
+---
+
+## Iteration 23 — Fix visible airport selector and partner portal calendar navigation
+
+### Last update
+
+`2026-12-16 15:56 IST` · Commit: `pending` — `fix: target visible airport row and partner calendar controls during live search`
+
+### Expected change and Functioning
+
+- Resolve the `500 Internal Server Error` during `Run Price Check` caused by `PlaywrightError: Locator.click: Element is not visible` on hidden `.city-selection-header-pill-item` elements inside IndiGo's booking widget, and support the partner portal's `react-date-range` calendar DOM across future months up to April 2027.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Added `_select_widget_airport()` to sequentially type the IATA code, skip `.city-selection-header`, `.pop-over-header-mobile`, `.sr-only`, and `.no-airport-found` elements, mark the matching visible airport row with `data-pw-pick='1'`, and trigger a real Playwright click.
+  - Added `_select_widget_date()` handling both `[data-date]` (retail) and `.rdrMonth` / `.rdrMonthName` + `dispatch_event("click")` on `button.rdrNextButton` (partner portal).
+  - Updated `_do_search()` response listener to match `"flight/search"`, `"flightsearch"`, or `"availability"` JSON containing `data.trips`, avoid redundant reloads when already authenticated, and wrap `PlaywrightError` into `RuntimeError` so single-bucket errors never return HTTP 500.
+- Verification run (`2026-12-16 15:56`):
+  - `.\.venv\Scripts\ruff.exe check app api tests alembic` -> `All checks passed!`
+  - `.\.venv\Scripts\python.exe -m pytest -v` -> `12 passed, 1 warning in 6.33s`
+  - `npm run build` (`tsc -b && vite build`) -> `✓ 1601 modules transformed.`, `✓ built in 3.79s`
+  - Live browser widget verification (`verify_live_widget.py` on `goindigo.in`): selected `DEL → BOM` (`2026-12-20`) and captured `144` live `FlightOffer`s cleanly; partner calendar navigation (`test_dispatch_next.py` on `access.goindigo.in`) stepped cleanly to `April 2027` (`Departure Date | 24 Apr | Saturday` verified in `verify_access_widget.py` for calendar selection).

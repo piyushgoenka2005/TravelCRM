@@ -2,7 +2,8 @@ import { FormEvent, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Activity, KeyRound, Plane, Search } from "lucide-react";
 import { AirportSelect } from "../components/AirportSelect";
-import { searchFlights, SearchResponse } from "../lib/api";
+import { OtpPromptModal } from "../components/OtpPromptModal";
+import { OtpChallenge, OtpRequiredError, searchFlights, SearchResponse } from "../lib/api";
 
 export function MetaSearchPage() {
   const navigate = useNavigate();
@@ -15,9 +16,9 @@ export function MetaSearchPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<SearchResponse | null>(null);
+  const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
+  async function runSearch() {
     setLoading(true);
     setError(null);
     try {
@@ -29,10 +30,19 @@ export function MetaSearchPage() {
       });
       setData(response);
     } catch (err) {
+      if (err instanceof OtpRequiredError) {
+        setOtpChallenge(err.challenge);
+        return;
+      }
       setError(err instanceof Error ? err.message : "Search request failed");
     } finally {
       setLoading(false);
     }
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    await runSearch();
   }
 
   return (
@@ -166,13 +176,22 @@ export function MetaSearchPage() {
                   <p className="text-lg font-bold text-slate-900">
                     ₹{offer.total_fare.toLocaleString("en-IN")}
                   </p>
-                  <p className="text-[11px] text-slate-400">Live comparable fare (reissue on IndiGo)</p>
+                  <p className="text-[11px] text-slate-400">Live comparable fare</p>
                 </div>
               </div>
             ))}
           </div>
         </div>
       )}
+
+      <OtpPromptModal
+        challenge={otpChallenge}
+        onClose={() => setOtpChallenge(null)}
+        onVerified={async () => {
+          setOtpChallenge(null);
+          await runSearch();
+        }}
+      />
     </div>
   );
 }

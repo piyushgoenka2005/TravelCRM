@@ -16,16 +16,18 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
 class Settings(BaseSettings):
-    """Minimal application settings loaded from environment variables."""
+    """Application settings loaded from environment variables."""
 
     app_name: str = "IndiGo Meta-Search & PNR Price Watch"
     app_env: str = "development"
     database_url: str = "sqlite:///./travel_watch.db"
+    redis_url: str = ""
     app_encryption_key: str = ""
     inbound_email_secret: str = ""
     cron_secret: str = ""
@@ -33,10 +35,21 @@ class Settings(BaseSettings):
     telegram_chat_id: str = ""
     resend_api_key: str = ""
     alert_from_email: str = "alerts@yourdomain.com"
+
+    # Primary IndiGo NDC API settings
+    ndc_mode: str = "live"
+    ndc_base_url: str = "https://developer.goindigo.in"
+    ndc_monitoring_enabled: bool = True
+    ndc_max_qps: float = 2.0
+
+    # Isolated Agent Portal Playwright fallback settings
+    portal_fallback_enabled: bool = True
     indigo_mode: str = "live"
     indigo_portal_url: str = "https://access.goindigo.in/?linkNav=partner-login_header"
     indigo_headless: bool = False
+    indigo_background_window: bool = True
     indigo_browser_channel: str = "chrome"
+
     cors_origins: list[str] = ["http://localhost:5173"]
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -68,12 +81,12 @@ def _get_fernet() -> Fernet:
 
 
 def encrypt_secret(value: str) -> str:
-    """Encrypt sensitive credentials or session cookies before DB storage."""
+    """Encrypt sensitive credentials, API secrets, or session tokens before DB storage."""
     return _get_fernet().encrypt(value.encode("utf-8")).decode("utf-8")
 
 
 def decrypt_secret(token: str) -> str:
-    """Decrypt stored credentials or session cookies."""
+    """Decrypt stored credentials, API secrets, or session tokens."""
     return _get_fernet().decrypt(token.encode("utf-8")).decode("utf-8")
 
 
@@ -89,8 +102,34 @@ class Base(DeclarativeBase):
     """Base ORM class."""
 
 
+class NdcConnection(Base):
+    """Authorized IndiGo NDC API credentials & OAuth token state (isolated from Portal OTP)."""
+
+    __tablename__ = "ndc_connections"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True, default=new_id)
+    provider: Mapped[str] = mapped_column(String(40), default="indigo_ndc", index=True)
+    environment: Mapped[str] = mapped_column(String(24), default="sandbox")
+    agency_code: Mapped[str] = mapped_column(String(60), default="")
+    client_id: Mapped[str] = mapped_column(String(180), nullable=False)
+    encrypted_client_secret: Mapped[str] = mapped_column(Text, nullable=False)
+    encrypted_api_key: Mapped[str | None] = mapped_column(Text)
+    encrypted_access_token: Mapped[str | None] = mapped_column(Text)
+    encrypted_refresh_token: Mapped[str | None] = mapped_column(Text)
+    token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    base_url: Mapped[str] = mapped_column(String(255), default="https://developer.goindigo.in")
+    status: Mapped[str] = mapped_column(String(30), default="disconnected")
+    last_error: Mapped[str | None] = mapped_column(Text)
+    last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
 class VendorConnection(Base):
-    """Stores IndiGo (and future airline) account credentials & active session state."""
+    """Stores isolated Agent Portal Playwright credentials & OTP session state (fallback)."""
 
     __tablename__ = "vendor_connections"
 
@@ -100,12 +139,15 @@ class VendorConnection(Base):
     login_id: Mapped[str] = mapped_column(String(180), nullable=False)
     encrypted_password: Mapped[str] = mapped_column(Text, nullable=False)
     otp_email_id: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    encrypted_imap_app_password: Mapped[str | None] = mapped_column(Text)
     encrypted_session_data: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30), default="awaiting_otp")
     last_error: Mapped[str | None] = mapped_column(Text)
     last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
 
 
 class OtpInbox(Base):
@@ -124,7 +166,7 @@ class OtpInbox(Base):
 
 
 class PnrWatch(Base):
-    """Enrolled PNRs / flight itineraries monitored for price drops."""
+    """Active PNRs / flight segments monitored 3x daily for comparable price drops."""
 
     __tablename__ = "pnr_watches"
 
@@ -132,12 +174,20 @@ class PnrWatch(Base):
     pnr: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
     passenger_last_name: Mapped[str] = mapped_column(String(100), default="")
     vendor_code: Mapped[str] = mapped_column(String(40), default="indigo")
+    source_channel: Mapped[str] = mapped_column(String(30), default="ndc_api")
+    ndc_order_id: Mapped[str | None] = mapped_column(String(64), index=True)
     airline_code: Mapped[str] = mapped_column(String(16), default="6E")
     origin: Mapped[str] = mapped_column(String(8), nullable=False)
     destination: Mapped[str] = mapped_column(String(8), nullable=False)
     travel_date: Mapped[date] = mapped_column(Date, nullable=False)
     flight_number: Mapped[str] = mapped_column(String(24), nullable=False)
     cabin: Mapped[str] = mapped_column(String(40), default="Economy")
+    fare_family: Mapped[str | None] = mapped_column(String(60))
+    fare_basis: Mapped[str | None] = mapped_column(String(40))
+    corporate_code: Mapped[str | None] = mapped_column(String(60), index=True)
+    is_corporate: Mapped[bool] = mapped_column(Boolean, default=False)
+    fare_rules_json: Mapped[str | None] = mapped_column(Text)
+    pax_count: Mapped[int] = mapped_column(Integer, default=1)
     paid_fare: Mapped[float] = mapped_column(Float, nullable=False)
     estimated_reissue_fee: Mapped[float] = mapped_column(Float, default=0.0)
     min_savings_alert: Mapped[float] = mapped_column(Float, default=200.0)
@@ -145,11 +195,28 @@ class PnrWatch(Base):
     last_notified_fare: Mapped[float | None] = mapped_column(Float)
     notify_target: Mapped[str | None] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(30), default="active")
-    interval_minutes: Mapped[int] = mapped_column(Integer, default=360)
+    interval_minutes: Mapped[int] = mapped_column(Integer, default=480)
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_check_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class FareHistory(Base):
+    """Time-series fare observations captured during scheduled or manual checks."""
+
+    __tablename__ = "fare_histories"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True, default=new_id)
+    pnr_watch_id: Mapped[str] = mapped_column(
+        String(24), ForeignKey("pnr_watches.id", ondelete="CASCADE"), index=True
+    )
+    observed_fare: Mapped[float] = mapped_column(Float, nullable=False)
+    fare_family: Mapped[str | None] = mapped_column(String(60))
+    fare_basis: Mapped[str | None] = mapped_column(String(40))
+    is_corporate: Mapped[bool] = mapped_column(Boolean, default=False)
+    price_difference: Mapped[float] = mapped_column(Float, default=0.0)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
 class AlertLog(Base):
@@ -165,16 +232,77 @@ class AlertLog(Base):
     route: Mapped[str] = mapped_column(String(20), nullable=False)
     flight_number: Mapped[str] = mapped_column(String(24), nullable=False)
     vendor_code: Mapped[str] = mapped_column(String(40), nullable=False)
+    is_corporate: Mapped[bool] = mapped_column(Boolean, default=False)
+    corporate_code: Mapped[str | None] = mapped_column(String(60))
     old_fare: Mapped[float] = mapped_column(Float, nullable=False)
     new_fare: Mapped[float] = mapped_column(Float, nullable=False)
     net_savings: Mapped[float] = mapped_column(Float, nullable=False)
     channel: Mapped[str] = mapped_column(String(40), default="in_app")
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class JobRun(Base):
+    """Audit log for background PNR sync and 3x daily fare monitoring jobs."""
+
+    __tablename__ = "job_runs"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True, default=new_id)
+    job_type: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    trigger: Mapped[str] = mapped_column(String(24), default="manual")
+    status: Mapped[str] = mapped_column(String(24), default="running")
+    items_total: Mapped[int] = mapped_column(Integer, default=0)
+    items_succeeded: Mapped[int] = mapped_column(Integer, default=0)
+    items_failed: Mapped[int] = mapped_column(Integer, default=0)
+    route_date_searches: Mapped[int] = mapped_column(Integer, default=0)
+    error_summary: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+_SQLITE_MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
+    "pnr_watches": (
+        ("source_channel", "VARCHAR(30) DEFAULT 'ndc_api'"),
+        ("ndc_order_id", "VARCHAR(64)"),
+        ("fare_family", "VARCHAR(60)"),
+        ("fare_basis", "VARCHAR(40)"),
+        ("corporate_code", "VARCHAR(60)"),
+        ("is_corporate", "BOOLEAN DEFAULT 0"),
+        ("fare_rules_json", "TEXT"),
+        ("pax_count", "INTEGER DEFAULT 1"),
+    ),
+    "alerts": (
+        ("is_corporate", "BOOLEAN DEFAULT 0"),
+        ("corporate_code", "VARCHAR(60)"),
+        ("checked_at", "DATETIME"),
+    ),
+    "vendor_connections": (
+        ("encrypted_imap_app_password", "TEXT"),
+    ),
+}
+
+
+def _ensure_sqlite_upgrade_columns(bind_engine) -> None:
+    """Add new columns idempotently to pre-existing local SQLite databases."""
+    if bind_engine.dialect.name != "sqlite":
+        return
+    with bind_engine.begin() as conn:
+        for table_name, cols in _SQLITE_MIGRATION_COLUMNS.items():
+            existing = {
+                row[1]
+                for row in conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()
+            }
+            for col_name, col_ddl in cols:
+                if col_name not in existing:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}")
+                    )
+
+
 def init_db() -> None:
-    """Create the 4 minimal tables if they do not yet exist."""
+    """Create tables if missing and apply safe SQLite additive column upgrades."""
     Base.metadata.create_all(bind=engine)
+    _ensure_sqlite_upgrade_columns(engine)
 
 
 def get_db() -> Generator[Session, None, None]:

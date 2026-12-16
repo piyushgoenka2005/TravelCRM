@@ -1,11 +1,26 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api/v1";
 
+export interface NdcConnectionPublic {
+  id: string;
+  provider: string;
+  environment: "sandbox" | "production";
+  agency_code: string;
+  client_id: string;
+  base_url: string;
+  status: string;
+  token_expires_at: string | null;
+  last_error: string | null;
+  last_verified_at: string | null;
+  last_synced_at: string | null;
+}
+
 export interface ConnectorPublic {
   id: string;
   vendor_code: string;
   account_role: "main_pnr" | "search_pricing";
   login_id: string;
   otp_email_id: string;
+  imap_auto_otp: boolean;
   status: string;
   last_error: string | null;
   last_verified_at: string | null;
@@ -23,6 +38,9 @@ export interface FlightOffer {
   arrival_time: string;
   cabin: string;
   fare_family: string | null;
+  fare_basis: string | null;
+  corporate_code: string | null;
+  is_corporate: boolean;
   baggage: string | null;
   refundable: boolean | null;
   total_fare: number;
@@ -49,11 +67,17 @@ export interface PnrWatchItem {
   pnr: string;
   passenger_last_name: string;
   vendor_code: string;
+  source_channel: string;
   origin: string;
   destination: string;
   travel_date: string;
   flight_number: string;
   cabin: string;
+  fare_family: string | null;
+  fare_basis: string | null;
+  corporate_code: string | null;
+  is_corporate: boolean;
+  pax_count: number;
   paid_fare: number;
   estimated_reissue_fee: number;
   min_savings_alert: number;
@@ -61,6 +85,18 @@ export interface PnrWatchItem {
   status: "active" | "paused";
   interval_minutes: number;
   last_checked_at: string | null;
+  next_check_at: string | null;
+  last_error?: string | null;
+}
+
+export interface FareHistoryItem {
+  id: string;
+  observed_fare: number;
+  fare_family: string | null;
+  fare_basis: string | null;
+  is_corporate: boolean;
+  price_difference: number;
+  checked_at: string;
 }
 
 export interface AlertItem {
@@ -71,11 +107,45 @@ export interface AlertItem {
   route: string;
   flight_number: string;
   vendor_code: string;
+  is_corporate: boolean;
+  corporate_code: string | null;
   old_fare: number;
   new_fare: number;
+  price_difference: number;
   net_savings: number;
   channel: string;
+  checked_at: string;
   sent_at: string;
+}
+
+export interface JobRunItem {
+  id: string;
+  job_type: string;
+  trigger: string;
+  status: string;
+  items_total: number;
+  items_succeeded: number;
+  items_failed: number;
+  route_date_searches: number;
+  error_summary: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface OtpChallenge {
+  account_role: "main_pnr" | "search_pricing";
+  otp_email_id: string;
+  login_id: string;
+  message: string;
+}
+
+export class OtpRequiredError extends Error {
+  challenge: OtpChallenge;
+  constructor(challenge: OtpChallenge) {
+    super(challenge.message);
+    this.name = "OtpRequiredError";
+    this.challenge = challenge;
+  }
 }
 
 async function readErrorMessage(res: Response, fallback: string): Promise<string> {
@@ -92,17 +162,68 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
 
   if (body) {
     try {
-      const parsed = JSON.parse(body) as { detail?: unknown };
+      const parsed = JSON.parse(body) as {
+        detail?: unknown;
+        otp_required?: boolean;
+        account_role?: "main_pnr" | "search_pricing";
+        otp_email_id?: string;
+        login_id?: string;
+      };
+      if (parsed.otp_required && parsed.account_role && parsed.otp_email_id) {
+        throw new OtpRequiredError({
+          account_role: parsed.account_role,
+          otp_email_id: parsed.otp_email_id,
+          login_id: parsed.login_id ?? "IndiGo",
+          message:
+            typeof parsed.detail === "string" && parsed.detail
+              ? parsed.detail
+              : `Enter OTP sent to ${parsed.otp_email_id}`,
+        });
+      }
       if (typeof parsed.detail === "string" && parsed.detail) {
         return `${fallback}: ${parsed.detail}`;
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof OtpRequiredError) throw err;
       // Fall through to plain-text error response
     }
     return `${fallback} (${res.status}): ${body}`;
   }
 
   return `${fallback} (${res.status})`;
+}
+
+export async function listNdcConnections(): Promise<NdcConnectionPublic[]> {
+  const res = await fetch(`${API_BASE}/connectors/ndc`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load NDC status"));
+  return res.json();
+}
+
+export async function connectIndigoNdc(payload: {
+  environment: "sandbox" | "production";
+  agency_code: string;
+  client_id: string;
+  client_secret: string;
+  api_key?: string;
+  base_url?: string;
+}): Promise<NdcConnectionPublic> {
+  const res = await fetch(`${API_BASE}/connectors/ndc/connect`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to connect IndiGo NDC"));
+  return res.json();
+}
+
+export async function syncNdcPnrs(): Promise<{
+  fetched: number;
+  newly_enrolled: number;
+  job_id: string;
+}> {
+  const res = await fetch(`${API_BASE}/connectors/ndc/sync-pnrs`, { method: "POST" });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "NDC PNR sync failed"));
+  return res.json();
 }
 
 export async function listConnectors(): Promise<ConnectorPublic[]> {
@@ -116,6 +237,7 @@ export async function connectIndigo(payload: {
   login_id: string;
   password: string;
   otp_email_id: string;
+  imap_app_password?: string;
 }): Promise<ConnectorPublic> {
   const res = await fetch(`${API_BASE}/connectors/indigo/connect`, {
     method: "POST",
@@ -123,6 +245,18 @@ export async function connectIndigo(payload: {
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to connect IndiGo"));
+  return res.json();
+}
+
+export async function retriggerIndigoOtp(
+  accountRole: "main_pnr" | "search_pricing"
+): Promise<ConnectorPublic> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/retrigger-otp`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ account_role: accountRole }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Could not request fresh OTP"));
   return res.json();
 }
 
@@ -150,6 +284,7 @@ export async function searchFlights(payload: {
   destination: string;
   travel_date: string;
   cabin: string;
+  corporate_code?: string;
 }): Promise<SearchResponse> {
   const res = await fetch(`${API_BASE}/search/flights`, {
     method: "POST",
@@ -166,25 +301,9 @@ export async function listPnrWatches(): Promise<PnrWatchItem[]> {
   return res.json();
 }
 
-export async function createPnrWatch(payload: {
-  pnr: string;
-  passenger_last_name: string;
-  origin: string;
-  destination: string;
-  travel_date: string;
-  flight_number: string;
-  cabin: string;
-  paid_fare: number;
-  estimated_reissue_fee: number;
-  min_savings_alert: number;
-  notify_target?: string;
-}): Promise<{ id: string; pnr: string; status: string }> {
-  const res = await fetch(`${API_BASE}/pnr-watches`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to enroll PNR"));
+export async function getPnrFareHistory(watchId: string): Promise<FareHistoryItem[]> {
+  const res = await fetch(`${API_BASE}/pnr-watches/${watchId}/fare-history`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load fare history"));
   return res.json();
 }
 
@@ -195,12 +314,17 @@ export async function checkSinglePnr(watchId: string): Promise<Record<string, un
 }
 
 export async function runDuePnrChecks(): Promise<{
+  job_id?: string;
   synced_fetched: number;
   synced_new: number;
   sync_error?: string | null;
+  route_date_searches?: number;
   checked: number;
+  succeeded?: number;
+  failed?: number;
+  first_error?: string | null;
 }> {
-  const res = await fetch(`${API_BASE}/cron/check-pnrs`, { method: "POST" });
+  const res = await fetch(`${API_BASE}/cron/check-pnrs?enforce_due=false`, { method: "POST" });
   if (!res.ok) throw new Error(await readErrorMessage(res, "Batch check failed"));
   return res.json();
 }
@@ -227,5 +351,11 @@ export async function deletePnrWatch(watchId: string): Promise<void> {
 export async function listAlerts(): Promise<AlertItem[]> {
   const res = await fetch(`${API_BASE}/alerts`);
   if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load alerts"));
+  return res.json();
+}
+
+export async function listJobRuns(): Promise<JobRunItem[]> {
+  const res = await fetch(`${API_BASE}/jobs`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load jobs"));
   return res.json();
 }

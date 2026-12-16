@@ -1,47 +1,97 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Activity, Check, Copy, KeyRound, Plane, RefreshCw, Search, ShieldCheck } from "lucide-react";
+import {
+  Activity,
+  Check,
+  Clock,
+  Copy,
+  History,
+  KeyRound,
+  Plane,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import {
   AlertItem,
   checkSinglePnr,
   ConnectorPublic,
   deletePnrWatch,
+  FareHistoryItem,
+  getPnrFareHistory,
+  JobRunItem,
   listAlerts,
   listConnectors,
+  listJobRuns,
+  listNdcConnections,
   listPnrWatches,
+  NdcConnectionPublic,
+  OtpChallenge,
+  OtpRequiredError,
   PnrWatchItem,
   runDuePnrChecks,
   syncMainAccountPnrs,
+  syncNdcPnrs,
   updatePnrWatchStatus,
 } from "../lib/api";
+import { OtpPromptModal } from "../components/OtpPromptModal";
 
 type WatchFilter = "all" | "drops" | "active" | "paused";
 
 const PAGE_SIZE = 50;
 
+function formatIstDateTime(iso?: string | null): string {
+  if (!iso) return "—";
+  try {
+    return (
+      new Date(iso).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      }) + " IST"
+    );
+  } catch {
+    return iso;
+  }
+}
+
 export function PriceWatchPage() {
   const navigate = useNavigate();
   const [watches, setWatches] = useState<PnrWatchItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
+  const [ndcConnections, setNdcConnections] = useState<NdcConnectionPublic[]>([]);
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
+  const [jobs, setJobs] = useState<JobRunItem[]>([]);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<WatchFilter>("all");
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [copiedPnr, setCopiedPnr] = useState<string | null>(null);
+  const [historyTarget, setHistoryTarget] = useState<PnrWatchItem | null>(null);
+  const [historyItems, setHistoryItems] = useState<FareHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
+  const [pendingRetry, setPendingRetry] = useState<(() => Promise<void>) | null>(null);
 
   async function refresh() {
     try {
-      const [w, a, c] = await Promise.all([
+      const [w, a, ndc, c, j] = await Promise.all([
         listPnrWatches(),
         listAlerts(),
+        listNdcConnections(),
         listConnectors(),
+        listJobRuns(),
       ]);
       setWatches(w);
       setAlerts(a);
+      setNdcConnections(ndc);
       setConnectors(c);
+      setJobs(j);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load Price Watch data");
     }
@@ -51,17 +101,35 @@ export function PriceWatchPage() {
     void refresh();
   }, []);
 
-  async function handleSyncMain() {
+  const ndcConnected = ndcConnections.some((n) => n.status === "connected");
+  const portalBookingConnected = connectors.some(
+    (c) => c.account_role === "main_pnr" && (c.status === "connected" || c.imap_auto_otp)
+  );
+  const latestJob = jobs[0];
+
+  async function handleSyncPnrs() {
     setBusy(true);
     setError(null);
     setStatusMessage(null);
     try {
-      const res = await syncMainAccountPnrs();
-      setStatusMessage(
-        `Auto-synced ${res.fetched} PNR(s) from IndiGo Booking Account (${res.newly_enrolled} new).`
-      );
+      if (ndcConnected) {
+        const res = await syncNdcPnrs();
+        setStatusMessage(
+          `Synced ${res.fetched} PNR(s) via IndiGo NDC API (${res.newly_enrolled} new).`
+        );
+      } else {
+        const res = await syncMainAccountPnrs();
+        setStatusMessage(
+          `Synced ${res.fetched} PNR(s) via Agent Portal fallback (${res.newly_enrolled} new).`
+        );
+      }
       await refresh();
     } catch (err) {
+      if (err instanceof OtpRequiredError) {
+        setOtpChallenge(err.challenge);
+        setPendingRetry(() => handleSyncPnrs);
+        return;
+      }
       setError(err instanceof Error ? err.message : "PNR sync failed");
     } finally {
       setBusy(false);
@@ -74,19 +142,69 @@ export function PriceWatchPage() {
     setStatusMessage(null);
     try {
       const res = await runDuePnrChecks();
-      const parts = [`Checked ${res.checked} active PNR(s)`];
+      const succeededCount = res.succeeded ?? res.checked;
+      const failedCount = res.failed ?? 0;
+      const parts = [`Checked ${res.checked} active PNR(s) (${succeededCount} succeeded)`];
+      if (res.route_date_searches != null) {
+        parts.push(`${res.route_date_searches} route+date search(es)`);
+      }
       if (res.synced_fetched > 0 || res.synced_new > 0) {
         parts.unshift(`Synced ${res.synced_fetched} PNR(s) (${res.synced_new} new)`);
       }
-      setStatusMessage(`${parts.join(" · ")}.`);
+      if (failedCount > 0) {
+        setError(
+          `${failedCount} PNR check(s) failed${res.first_error ? `: ${res.first_error}` : "."}`
+        );
+      } else {
+        setStatusMessage(`${parts.join(" · ")}.`);
+      }
       if (res.sync_error) {
-        setError(`Booking sync note: ${res.sync_error}`);
+        setError((prev) =>
+          prev ? `${prev} · Sync note: ${res.sync_error}` : `Sync note: ${res.sync_error}`
+        );
       }
       await refresh();
     } catch (err) {
+      if (err instanceof OtpRequiredError) {
+        setOtpChallenge(err.challenge);
+        setPendingRetry(() => handleRunDue);
+        return;
+      }
       setError(err instanceof Error ? err.message : "Price check failed");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleCheckSingle(watchId: string) {
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const res = await checkSinglePnr(watchId);
+      if (res.status === "error" && typeof res.error === "string") {
+        setError(res.error);
+      }
+      await refresh();
+    } catch (err) {
+      if (err instanceof OtpRequiredError) {
+        setOtpChallenge(err.challenge);
+        setPendingRetry(() => () => handleCheckSingle(watchId));
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Check failed");
+    }
+  }
+
+  async function handleOpenHistory(watch: PnrWatchItem) {
+    setHistoryTarget(watch);
+    setHistoryItems([]);
+    setHistoryLoading(true);
+    try {
+      setHistoryItems(await getPnrFareHistory(watch.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load fare history");
+    } finally {
+      setHistoryLoading(false);
     }
   }
 
@@ -100,9 +218,6 @@ export function PriceWatchPage() {
     }
   }
 
-  const mainConn = connectors.find((c) => c.account_role === "main_pnr");
-  const pricingConn = connectors.find((c) => c.account_role === "search_pricing");
-
   const filteredWatches = useMemo(() => {
     const q = query.trim().toUpperCase();
     return watches.filter((w) => {
@@ -112,7 +227,7 @@ export function PriceWatchPage() {
         filter === "drops" &&
         !(
           w.last_observed_fare != null &&
-          w.paid_fare - w.last_observed_fare - w.estimated_reissue_fee >= w.min_savings_alert
+          w.paid_fare - w.last_observed_fare >= w.min_savings_alert
         )
       ) {
         return false;
@@ -123,7 +238,8 @@ export function PriceWatchPage() {
         w.passenger_last_name.toUpperCase().includes(q) ||
         w.flight_number.toUpperCase().includes(q) ||
         w.origin.toUpperCase().includes(q) ||
-        w.destination.toUpperCase().includes(q)
+        w.destination.toUpperCase().includes(q) ||
+        (w.corporate_code ?? "").toUpperCase().includes(q)
       );
     });
   }, [watches, query, filter]);
@@ -166,11 +282,11 @@ export function PriceWatchPage() {
           <button
             type="button"
             disabled={busy}
-            onClick={handleSyncMain}
+            onClick={handleSyncPnrs}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
-            Sync PNRs from IndiGo
+            Sync PNRs
           </button>
           <button
             type="button"
@@ -184,17 +300,16 @@ export function PriceWatchPage() {
         </div>
       </div>
 
-      {/* Auto-Fetch & Reissue Workflow Overview Bar */}
+      {/* Monitoring Overview Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200/90 bg-slate-50/70 px-5 py-4">
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
             <ShieldCheck className="h-4 w-4 text-emerald-600" />
-            Automated IndiGo PNR Sync &amp; Price Drop Monitoring
+            Automated IndiGo Price Monitoring (3× Daily IST)
           </div>
           <p className="text-xs text-slate-500">
-            Upcoming bookings are auto-fetched from your main IndiGo portal account and monitored 4×
-            daily (every 6 hours). When a fare drops below paid price, review the PNR below and
-            reissue manually on IndiGo.
+            Active PNRs are checked automatically 3× daily at <strong>06:00, 14:00, and 22:00 IST</strong>{" "}
+            against comparable retail and corporate fares. Alerts fire once per lower fare tier.
           </p>
         </div>
 
@@ -203,26 +318,23 @@ export function PriceWatchPage() {
             type="button"
             onClick={() => navigate("/connectors")}
             className={`rounded-full px-3 py-1 font-semibold ${
-              mainConn?.status === "connected"
+              ndcConnected
                 ? "bg-emerald-50 text-emerald-700"
                 : "bg-amber-50 text-amber-700 hover:bg-amber-100"
             }`}
           >
-            Booking Account:{" "}
-            {mainConn?.status === "connected" ? "Connected" : "Connect in Suppliers"}
+            IndiGo NDC API: {ndcConnected ? "Connected" : "Configure in Suppliers"}
           </button>
-          <button
-            type="button"
-            onClick={() => navigate("/connectors")}
-            className={`rounded-full px-3 py-1 font-semibold ${
-              pricingConn?.status === "connected"
-                ? "bg-emerald-50 text-emerald-700"
-                : "bg-amber-50 text-amber-700 hover:bg-amber-100"
-            }`}
-          >
-            Fare Search Account:{" "}
-            {pricingConn?.status === "connected" ? "Connected" : "Connect in Suppliers"}
-          </button>
+          {portalBookingConnected && (
+            <span className="rounded-full bg-slate-100 px-3 py-1 font-semibold text-slate-600">
+              Portal Fallback: Active
+            </span>
+          )}
+          {latestJob && (
+            <span className="rounded-full border border-slate-200 bg-white px-3 py-1 font-medium text-slate-600">
+              Last Run: {latestJob.status} ({latestJob.items_succeeded}/{latestJob.items_total})
+            </span>
+          )}
         </div>
       </div>
 
@@ -237,21 +349,21 @@ export function PriceWatchPage() {
         </div>
       )}
 
-      {/* Price Drop Alert Cards — Primary Action Items for Manual Reissue */}
+      {/* Price Drop Alert Cards */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-base font-bold text-slate-900">
-            Price Drop Alerts — Ready to Reissue ({alerts.length})
+            Price Drop Alerts ({alerts.length})
           </h3>
           <span className="text-xs text-slate-400">
-            Verify live fare on IndiGo and reissue manually
+            Comparable fare drops detected vs. original booked fare
           </span>
         </div>
 
         {alerts.length === 0 ? (
           <div className="rounded-2xl border border-slate-200/90 bg-slate-50/60 p-5 text-sm text-slate-500">
-            No price drops detected yet. Alerts with PNR and passenger details will appear here
-            whenever a tracked flight drops below the booked fare.
+            No price drops detected yet. Notifications appear here with full PNR, fare, and check
+            time details when a comparable fare drops below the original paid fare.
           </div>
         ) : (
           <div className="grid gap-3 md:grid-cols-2">
@@ -261,13 +373,18 @@ export function PriceWatchPage() {
                 className="rounded-2xl border border-emerald-200/90 bg-white p-4 shadow-2xs"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="rounded-md bg-emerald-600 px-2 py-0.5 text-xs font-bold text-white">
-                      Save ₹{a.net_savings.toLocaleString("en-IN")}
+                      Drop ₹{(a.price_difference ?? a.net_savings).toLocaleString("en-IN")}
                     </span>
                     <span className="text-sm font-bold text-slate-900">
                       IndiGo {a.flight_number} · {a.route.replace("-", " → ")}
                     </span>
+                    {a.is_corporate && (
+                      <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-[#5B4CE4]">
+                        Corporate{a.corporate_code ? `: ${a.corporate_code}` : ""}
+                      </span>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -301,7 +418,7 @@ export function PriceWatchPage() {
 
                 <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
                   <span className="rounded-md bg-indigo-50 px-2 py-0.5 font-medium text-[#5B4CE4] line-through">
-                    Booked ₹{a.old_fare.toLocaleString("en-IN")}
+                    Original ₹{a.old_fare.toLocaleString("en-IN")}
                   </span>
                   <span className="text-slate-400">→</span>
                   <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-bold text-emerald-700">
@@ -310,13 +427,14 @@ export function PriceWatchPage() {
                 </div>
 
                 <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-                  <span className="inline-flex items-center gap-1 font-medium text-emerald-700">
-                    <Check className="h-3 w-3" /> Check &amp; reissue manually on IndiGo
+                  <span className="inline-flex items-center gap-1 font-medium text-slate-600">
+                    <Clock className="h-3 w-3 text-emerald-600" /> Checked{" "}
+                    {formatIstDateTime(a.checked_at || a.sent_at)}
                   </span>
                   <span>
-                    Alert:{" "}
+                    Channel:{" "}
                     {a.channel === "in_app"
-                      ? "In-App"
+                      ? "Website"
                       : a.channel === "email"
                         ? "Email"
                         : "Telegram"}
@@ -328,7 +446,7 @@ export function PriceWatchPage() {
         )}
       </div>
 
-      {/* Auto-Fetched Monitored PNRs Directory (Scalable for 500+ Bookings) */}
+      {/* Monitored PNRs Directory */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-base font-bold text-slate-900">
@@ -344,7 +462,7 @@ export function PriceWatchPage() {
                   setQuery(e.target.value);
                   setVisibleCount(PAGE_SIZE);
                 }}
-                placeholder="Search PNR, surname, flight, route..."
+                placeholder="Search PNR, surname, flight, corp..."
                 className="w-64 rounded-xl border border-slate-200 bg-white py-1.5 pr-3 pl-8 text-xs focus:border-[#5B4CE4] focus:outline-none"
               />
             </div>
@@ -382,8 +500,8 @@ export function PriceWatchPage() {
               <tr>
                 <th className="px-4 py-3">PNR &amp; Passenger</th>
                 <th className="px-4 py-3">Flight &amp; Route</th>
-                <th className="px-4 py-3">Booked Fare</th>
-                <th className="px-4 py-3">Latest Fare</th>
+                <th className="px-4 py-3">Original Fare</th>
+                <th className="px-4 py-3">Current Fare</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3 text-right">Actions</th>
               </tr>
@@ -393,7 +511,7 @@ export function PriceWatchPage() {
                 <tr>
                   <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
                     {watches.length === 0
-                      ? 'No synced PNRs yet. Connect your IndiGo Booking account in Suppliers and click "Sync PNRs from IndiGo".'
+                      ? 'No synced PNRs yet. Connect IndiGo NDC API (or Portal fallback) in Suppliers and click "Sync PNRs".'
                       : "No PNRs match your current filter."}
                   </td>
                 </tr>
@@ -401,12 +519,18 @@ export function PriceWatchPage() {
                 visibleWatches.map((w) => {
                   const hasDrop =
                     w.last_observed_fare != null &&
-                    w.paid_fare - w.last_observed_fare - w.estimated_reissue_fee >=
-                      w.min_savings_alert;
+                    w.paid_fare - w.last_observed_fare >= w.min_savings_alert;
                   return (
                     <tr key={w.id} className="hover:bg-slate-50/60">
                       <td className="px-4 py-3">
-                        <div className="font-bold text-slate-900">{w.pnr}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-bold text-slate-900">{w.pnr}</span>
+                          {w.is_corporate && (
+                            <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-[#5B4CE4]">
+                              {w.corporate_code || "Corp"}
+                            </span>
+                          )}
+                        </div>
                         {w.passenger_last_name && (
                           <div className="text-xs text-slate-500">{w.passenger_last_name}</div>
                         )}
@@ -415,18 +539,28 @@ export function PriceWatchPage() {
                         <div className="font-medium text-slate-800">
                           {w.flight_number} · {w.origin} → {w.destination}
                         </div>
-                        <div className="text-xs text-slate-400">{w.travel_date}</div>
+                        <div className="text-xs text-slate-400">
+                          {w.travel_date}
+                          {w.fare_family ? ` · ${w.fare_family}` : ""}
+                        </div>
                       </td>
                       <td className="px-4 py-3">₹{w.paid_fare.toLocaleString("en-IN")}</td>
                       <td className="px-4 py-3">
                         {w.last_observed_fare != null ? (
-                          <span
-                            className={`font-semibold ${
-                              hasDrop ? "text-emerald-700" : "text-slate-700"
-                            }`}
-                          >
-                            ₹{w.last_observed_fare.toLocaleString("en-IN")}
-                          </span>
+                          <div>
+                            <span
+                              className={`font-semibold ${
+                                hasDrop ? "text-emerald-700" : "text-slate-700"
+                              }`}
+                            >
+                              ₹{w.last_observed_fare.toLocaleString("en-IN")}
+                            </span>
+                            {w.last_checked_at && (
+                              <div className="text-[11px] text-slate-400">
+                                {formatIstDateTime(w.last_checked_at)}
+                              </div>
+                            )}
+                          </div>
                         ) : (
                           "—"
                         )}
@@ -441,25 +575,28 @@ export function PriceWatchPage() {
                         >
                           {w.status === "active" ? "Active" : "Paused"}
                         </span>
+                        {w.last_error && (
+                          <div
+                            title={w.last_error}
+                            className="mt-1 max-w-[200px] truncate text-[11px] text-red-600"
+                          >
+                            {w.last_error}
+                          </div>
+                        )}
                       </td>
-                      <td className="space-x-2 px-4 py-3 text-right whitespace-nowrap">
+                      <td className="space-x-1.5 px-4 py-3 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenHistory(w)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          <History className="h-3 w-3" /> History
+                        </button>
                         <button
                           type="button"
                           disabled={w.status !== "active"}
-                          onClick={async () => {
-                            setError(null);
-                            setStatusMessage(null);
-                            try {
-                              const res = await checkSinglePnr(w.id);
-                              if (res.status === "error" && typeof res.error === "string") {
-                                setError(res.error);
-                              }
-                              await refresh();
-                            } catch (err) {
-                              setError(err instanceof Error ? err.message : "Check failed");
-                            }
-                          }}
-                          className="rounded-lg bg-[#5B4CE4] px-3 py-1 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-50"
+                          onClick={() => void handleCheckSingle(w.id)}
+                          className="rounded-lg bg-[#5B4CE4] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-50"
                         >
                           Check Now
                         </button>
@@ -479,7 +616,7 @@ export function PriceWatchPage() {
                               );
                             }
                           }}
-                          className="rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                         >
                           {w.status === "active" ? "Pause" : "Resume"}
                         </button>
@@ -495,7 +632,7 @@ export function PriceWatchPage() {
                               setError(err instanceof Error ? err.message : "Delete failed");
                             }
                           }}
-                          className="rounded-lg border border-red-200 bg-white px-3 py-1 text-xs font-semibold text-red-600 hover:bg-red-50"
+                          className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-600 hover:bg-red-50"
                         >
                           Remove
                         </button>
@@ -520,6 +657,93 @@ export function PriceWatchPage() {
           </div>
         )}
       </div>
+
+      {/* Fare History Modal */}
+      {historyTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 p-4">
+          <div className="w-full max-w-xl rounded-2xl bg-white p-5 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900">
+                  Fare History · PNR {historyTarget.pnr} ({historyTarget.flight_number})
+                </h4>
+                <p className="text-xs text-slate-500">
+                  {historyTarget.origin} → {historyTarget.destination} · {historyTarget.travel_date} ·
+                  Original ₹{historyTarget.paid_fare.toLocaleString("en-IN")}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryTarget(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 max-h-72 overflow-y-auto">
+              {historyLoading ? (
+                <p className="py-6 text-center text-xs text-slate-400">Loading fare history...</p>
+              ) : historyItems.length === 0 ? (
+                <p className="py-6 text-center text-xs text-slate-400">
+                  No fare checks recorded for this PNR yet.
+                </p>
+              ) : (
+                <table className="min-w-full divide-y divide-slate-100 text-xs">
+                  <thead className="bg-slate-50 text-left font-semibold text-slate-500">
+                    <tr>
+                      <th className="px-3 py-2">Check Time</th>
+                      <th className="px-3 py-2">Fare Family</th>
+                      <th className="px-3 py-2">Observed Fare</th>
+                      <th className="px-3 py-2">Difference</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {historyItems.map((h) => (
+                      <tr key={h.id}>
+                        <td className="px-3 py-2 text-slate-600">
+                          {formatIstDateTime(h.checked_at)}
+                        </td>
+                        <td className="px-3 py-2 text-slate-600">
+                          {h.fare_family || (h.is_corporate ? "Corporate" : "Standard")}
+                        </td>
+                        <td className="px-3 py-2 font-semibold text-slate-900">
+                          ₹{h.observed_fare.toLocaleString("en-IN")}
+                        </td>
+                        <td
+                          className={`px-3 py-2 font-semibold ${
+                            h.price_difference > 0 ? "text-emerald-700" : "text-slate-500"
+                          }`}
+                        >
+                          {h.price_difference > 0
+                            ? `-₹${h.price_difference.toLocaleString("en-IN")}`
+                            : `₹${Math.abs(h.price_difference).toLocaleString("en-IN")}`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      <OtpPromptModal
+        challenge={otpChallenge}
+        onClose={() => {
+          setOtpChallenge(null);
+          setPendingRetry(null);
+        }}
+        onVerified={async () => {
+          const retryFn = pendingRetry;
+          setOtpChallenge(null);
+          setPendingRetry(null);
+          await refresh();
+          if (retryFn) {
+            await retryFn();
+          }
+        }}
+      />
     </div>
   );
 }

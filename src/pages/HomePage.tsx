@@ -7,10 +7,13 @@ import {
   ConnectorPublic,
   listAlerts,
   listConnectors,
+  listNdcConnections,
   listPnrWatches,
+  NdcConnectionPublic,
   PnrWatchItem,
   runDuePnrChecks,
   syncMainAccountPnrs,
+  syncNdcPnrs,
 } from "../lib/api";
 
 function getGreeting(): string {
@@ -25,19 +28,22 @@ export function HomePage() {
   const [watches, setWatches] = useState<PnrWatchItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
+  const [ndcConnections, setNdcConnections] = useState<NdcConnectionPublic[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   async function loadAll() {
     try {
-      const [w, a, c] = await Promise.all([
+      const [w, a, c, ndc] = await Promise.all([
         listPnrWatches(),
         listAlerts(),
         listConnectors(),
+        listNdcConnections(),
       ]);
       setWatches(w);
       setAlerts(a);
       setConnectors(c);
+      setNdcConnections(ndc);
     } catch {
       // Keep dashboard graceful if backend isn't reachable yet
     }
@@ -61,12 +67,14 @@ export function HomePage() {
     }
   }
 
+  const ndcConnected = ndcConnections.some((n) => n.status === "connected");
+
   async function handleSyncMain() {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await syncMainAccountPnrs();
-      setNotice(`Imported ${res.fetched} PNR(s) from IndiGo (${res.newly_enrolled} new).`);
+      const res = ndcConnected ? await syncNdcPnrs() : await syncMainAccountPnrs();
+      setNotice(`Synced ${res.fetched} PNR(s) from IndiGo (${res.newly_enrolled} new).`);
       await loadAll();
     } catch (err) {
       setNotice(err instanceof Error ? err.message : "PNR sync failed");
@@ -81,7 +89,8 @@ export function HomePage() {
     month: "short",
   });
   const activeCount = watches.filter((w) => w.status === "active").length;
-  const connectedCount = connectors.filter((c) => c.status === "connected").length;
+  const connectedCount =
+    (ndcConnected ? 1 : 0) + connectors.filter((c) => c.status === "connected").length;
 
   return (
     <div className="space-y-6">
@@ -139,8 +148,8 @@ export function HomePage() {
             <div className="rounded-xl border border-dashed border-slate-200 bg-white p-8 text-center">
               <p className="text-sm font-semibold text-slate-800">No synced PNRs yet</p>
               <p className="mt-1 text-xs text-slate-500">
-                All upcoming bookings are automatically fetched from your connected IndiGo account
-                and monitored for lower fares before manual reissue.
+                Active bookings are automatically synced from your authorized IndiGo NDC API
+                (or Portal fallback) and checked 3× daily at 06:00, 14:00, and 22:00 IST.
               </p>
               <div className="mt-4 flex flex-wrap justify-center gap-2">
                 <button
@@ -170,7 +179,7 @@ export function HomePage() {
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white">
-                        Save ₹{alert.net_savings.toLocaleString("en-IN")}
+                        Drop ₹{(alert.price_difference ?? alert.net_savings).toLocaleString("en-IN")}
                       </span>
                       <span className="text-sm font-semibold text-slate-900">
                         IndiGo {alert.flight_number} · {alert.route.replace("-", " → ")}
@@ -179,8 +188,8 @@ export function HomePage() {
                     <p className="mt-0.5 text-xs text-slate-500">
                       PNR {alert.pnr}
                       {alert.passenger_last_name ? ` (${alert.passenger_last_name})` : ""}
-                      {alert.travel_date ? ` · ${alert.travel_date}` : ""} · Paid ₹
-                      {alert.old_fare.toLocaleString("en-IN")} → Observed ₹
+                      {alert.travel_date ? ` · ${alert.travel_date}` : ""} · Original ₹
+                      {alert.old_fare.toLocaleString("en-IN")} → Current ₹
                       {alert.new_fare.toLocaleString("en-IN")}
                     </p>
                   </div>
@@ -190,7 +199,7 @@ export function HomePage() {
                     onClick={() => navigate("/price-watch")}
                     className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
-                    Reissue Details
+                    View Alert
                   </button>
                 </div>
               ))}
@@ -306,10 +315,13 @@ export function HomePage() {
                 <ShieldCheck className="h-4 w-4 text-emerald-600" />
                 Supplier Connections
               </span>
-              <span className="text-slate-500">{connectedCount}/2 connected</span>
+              <span className="text-slate-500">
+                {ndcConnected ? "NDC Connected" : `${connectedCount} connected`}
+              </span>
             </div>
             <p className="mt-1 text-[11px] text-slate-500">
-              Booking account imports PNRs; fare search account monitors live airline pricing.
+              Primary IndiGo NDC API handles PNR sync and 3× daily monitoring; Agent Portal remains
+              available as isolated fallback.
             </p>
           </div>
         </div>
