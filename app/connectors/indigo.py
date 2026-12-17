@@ -378,61 +378,22 @@ _FARE_FAMILY_BY_PRODUCT = {
 
 
 def _select_widget_airport(page: Any, container_sel: str, airport_code: str) -> None:
-    """Open an IndiGo booking widget airport field, type the IATA code, and click the visible row."""
-    field = page.locator(container_sel).first
-    field.click()
-    page.wait_for_timeout(350)
+    """Open an IndiGo booking widget airport field, fill IATA code, and click the matching row."""
+    page.locator(container_sel).first.click()
+    page.wait_for_timeout(300)
 
     inp = page.locator(f"{container_sel} input").first
-    inp.fill("")
-    inp.press_sequentially(airport_code, delay=45)
+    inp.fill(airport_code)
 
-    tagged = False
-    for _ in range(6):
-        page.wait_for_timeout(450)
-        tagged = page.evaluate(
-            """({containerSel, code}) => {
-                const pop = document.querySelector(`${containerSel} .bw-popover__content`);
-                if (!pop) return false;
-                pop.querySelectorAll('[data-pw-pick]').forEach(el => el.removeAttribute('data-pw-pick'));
-                const codeRe = new RegExp(`\\\\b${code}\\\\b`, 'i');
-                const candidates = Array.from(pop.querySelectorAll('div, li, span, button'))
-                    .filter(el => {
-                        if (!(el.offsetWidth > 0 && el.offsetHeight > 0)) return false;
-                        if (
-                            el.closest(
-                                '.city-selection-header, .pop-over-header-mobile, .sr-only, .no-airport-found'
-                            )
-                        ) {
-                            return false;
-                        }
-                        const txt = (el.innerText || '').trim();
-                        if (!txt || txt.length >= 180 || /no airports found/i.test(txt)) {
-                            return false;
-                        }
-                        return codeRe.test(txt);
-                    });
-                if (candidates.length === 0) return false;
-                const exactBadge = candidates.find(
-                    el => (el.innerText || '').trim().toUpperCase() === code
-                );
-                const chosen = exactBadge || candidates[candidates.length - 1];
-                const row = chosen.closest('li, [role="option"], [class*="item"], button') || chosen;
-                row.setAttribute('data-pw-pick', '1');
-                return true;
-            }""",
-            {"containerSel": container_sel, "code": airport_code},
-        )
-        if tagged:
-            break
-
-    if tagged:
-        pick_loc = page.locator(f"{container_sel} .bw-popover__content [data-pw-pick='1']").first
-        pick_loc.click()
-        page.wait_for_timeout(450)
-        return
-
-    raise RuntimeError(f"Could not select airport {airport_code} in IndiGo search widget.")
+    badge_re = re.compile(rf"^\s*{re.escape(airport_code)}\s*$", re.IGNORECASE)
+    row = (
+        page.locator(f"{container_sel} .city-selection__list .city-selection__list-item:visible")
+        .filter(has=page.locator(".city-selection__list-item--info__right", has_text=badge_re))
+        .first
+    )
+    row.wait_for(state="visible", timeout=10000)
+    row.click()
+    page.wait_for_timeout(350)
 
 
 def _select_widget_date(page: Any, travel_date: date) -> None:
@@ -832,23 +793,9 @@ class IndigoConnector(BaseAirlineConnector):
 
             page.on("response", _on_response)
             try:
-                page.goto(settings.indigo_portal_url, wait_until="domcontentloaded", timeout=30000)
-                page.wait_for_selector(
-                    ".search-widget-form-body__from, input[name='userId']", timeout=15000
-                )
+                page.goto(settings.indigo_search_url, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_selector(".search-widget-form-body__from", timeout=15000)
                 page.wait_for_timeout(450)
-                if not _is_portal_authenticated(page) and session_data:
-                    _restore_session_storage(page, session_data)
-                    page.reload(wait_until="domcontentloaded", timeout=30000)
-                    page.wait_for_selector(
-                        ".search-widget-form-body__from, input[name='userId']", timeout=15000
-                    )
-                    page.wait_for_timeout(450)
-
-                if not _is_portal_authenticated(page):
-                    raise PortalSessionExpiredError(
-                        "IndiGo portal session expired or signed out. Re-authenticating."
-                    )
 
                 close_btn = _first_visible(
                     page,
@@ -860,7 +807,7 @@ class IndigoConnector(BaseAirlineConnector):
                 )
                 if close_btn is not None:
                     close_btn.click(force=True)
-                    page.wait_for_timeout(350)
+                    page.wait_for_timeout(300)
 
                 _select_widget_airport(page, ".search-widget-form-body__from", req_orig)
                 _select_widget_airport(page, ".search-widget-form-body__to", req_dest)
@@ -871,12 +818,16 @@ class IndigoConnector(BaseAirlineConnector):
                 )
                 if search_btn is None:
                     raise RuntimeError("Could not locate IndiGo flight Search button.")
-                search_btn.click()
+                if search_btn.get_attribute("aria-disabled") == "true":
+                    raise RuntimeError(
+                        f"IndiGo Search button stayed disabled for {req_orig}->{req_dest} ({target_iso})."
+                    )
+                search_btn.click(timeout=10000)
 
-                for _ in range(25):
+                for _ in range(26):
                     if "json" in captured_payload:
                         break
-                    page.wait_for_timeout(700)
+                    page.wait_for_timeout(500)
 
                 if "json" not in captured_payload:
                     raise RuntimeError(
@@ -893,11 +844,11 @@ class IndigoConnector(BaseAirlineConnector):
                     corporate_code=corporate_code,
                 )
             except PlaywrightError as exc:
-                raise RuntimeError(f"IndiGo portal search interaction failed: {exc}") from exc
+                raise RuntimeError(f"IndiGo flight search failed: {exc}") from exc
             finally:
                 page.remove_listener("response", _on_response)
 
-        return _get_actor(account_role).run(_do_search, timeout=75.0)
+        return _get_actor("search_pricing").run(_do_search, timeout=60.0)
 
     def fetch_pnrs(self, *, session_data: str | None = None) -> list[PnrRecord]:
         if settings.indigo_mode == "fixture":

@@ -553,3 +553,31 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
   - `.\.venv\Scripts\ruff.exe check app api tests alembic` -> `All checks passed!`
   - `.\.venv\Scripts\python.exe -m pytest -v` -> `13 passed, 1 warning in 10.17s` (isolated temporary SQLite DB with `indigo_mode="fixture"` and `ndc_mode="fixture"`)
   - `npm run build` (`tsc -b && vite build`) -> `✓ 1601 modules transformed.`, `✓ built in 7.61s`
+
+---
+
+## Iteration 25 — Switch live fare search to goindigo.in and fix BEM airport selector
+
+### Last update
+
+`2026-12-16 17:00 IST` · Commit: `pending` — `fix: use live goindigo search endpoint and BEM airport selectors`
+
+### Expected change and Functioning
+
+- Eliminate the partner portal `button:has-text('Search') aria-disabled="true"` failure and support both domestic and international IndiGo airport rows (`role="button"` vs autocomplete `normal-city-wrapper` rows without `role="button"`) cleanly with zero OTP prompts required during price searches.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\db.py`:
+  - Added `Settings.indigo_search_url: str = "https://www.goindigo.in/"` dedicated to live public fare lookups while keeping `indigo_portal_url` isolated for `main_pnr` Agent Portal PNR syncing.
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Updated `_select_widget_airport()` to match `.city-selection__list .city-selection__list-item:visible` filtered by exact IATA code in `.city-selection__list-item--info__right` (`re.IGNORECASE`), eliminating element detachment and international city mismatches.
+  - Updated `IndiGoConnector.search_flights()` (`_do_search`) to load `settings.indigo_search_url` inside the isolated `search_pricing` actor (freeing `main_pnr` from session expiry during price checks), guard against disabled Search buttons, and parse live `flightsearch/v3/flight/search` responses.
+- Verification run (`2026-12-16 17:00`):
+  - `.\.venv\Scripts\ruff.exe check app api tests alembic` -> `All checks passed!`
+  - `.\.venv\Scripts\python.exe -m pytest -v` -> `13 passed, 1 warning in 8.47s` (isolated temporary SQLite DB with `indigo_mode="fixture"` and `ndc_mode="fixture"`)
+  - `npm run build` (`tsc -b && vite build`) -> `✓ 1601 modules transformed.`, `✓ built in 4.87s`
+  - Live `IndiGoConnector.search_flights()` verification (`test_real_connector_search.py`, 30s total):
+    - `JAI -> STV (2026-12-17)` -> `4` offers (`6E-715 Saver ₹8,451.0`, `Flexi Plus ₹8,609.0`, `Super 6E ₹9,134.0`)
+    - `CCU -> JAI (2026-12-24)` -> `16` offers (`6E-416 Saver ₹12,875.0`, ...)
+    - `MAA -> BKK (2026-12-20)` -> `4` offers (`6E-1385 Saver ₹18,440.0`, `Flexi Plus ₹18,702.0`, ...)

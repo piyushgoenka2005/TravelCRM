@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     portal_fallback_enabled: bool = True
     indigo_mode: str = "live"
     indigo_portal_url: str = "https://access.goindigo.in/?linkNav=partner-login_header"
+    indigo_search_url: str = "https://www.goindigo.in/"
     indigo_headless: bool = False
     indigo_background_window: bool = True
     indigo_browser_channel: str = "chrome"
