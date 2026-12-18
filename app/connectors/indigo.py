@@ -556,6 +556,9 @@ class _PlaywrightRoleActor:
             "headless": settings.indigo_headless,
             "accept_downloads": True,
             "args": chrome_args,
+            # Keep Chrome's normal security sandbox (Playwright turns it off by default,
+            # which shows the "--no-sandbox" warning bar).
+            "chromium_sandbox": True,
         }
         if settings.indigo_browser_channel:
             launch_kwargs["channel"] = settings.indigo_browser_channel
@@ -1258,6 +1261,16 @@ class IndigoConnector(BaseAirlineConnector):
                     indigo_guard.set_status("awaiting_otp", "Waiting for manual OTP entry.")
                     return ("awaiting_otp", None, None)
 
+                if "something went wrong" in body_low:
+                    indigo_guard.set_status("needs_user_action", "IndiGo refused the login.")
+                    return (
+                        "error",
+                        None,
+                        "IndiGo showed 'Something went wrong' after Login. Do not retry "
+                        "repeatedly (it can lock the account). Check the same User ID and "
+                        "password by signing in yourself in normal Chrome: if that works, "
+                        "IndiGo is refusing logins from the automated window.",
+                    )
                 if any(
                     err in body_low
                     for err in (
@@ -1265,13 +1278,12 @@ class IndigoConnector(BaseAirlineConnector):
                         "invalid password",
                         "incorrect password",
                         "account locked",
-                        "something went wrong",
                     )
                 ):
                     return (
                         "error",
                         None,
-                        "IndiGo rejected login credentials or returned a portal error.",
+                        "IndiGo rejected the User ID or password.",
                     )
 
                 if _is_portal_authenticated(page):

@@ -1576,8 +1576,19 @@ def run_scheduler_tick(
 
     ordered_buckets = sorted(buckets.items(), key=lambda item: (item[0][4], item[0][2], item[0][3]))
 
+    if ordered_buckets and settings.indigo_search_requires_login:
+        search_conn = db.scalar(
+            select(VendorConnection).where(
+                VendorConnection.vendor_code == "indigo",
+                VendorConnection.account_role == "search_pricing",
+            )
+        )
+        if search_conn is None or not is_portal_connection_usable(search_conn):
+            # Wait for the search account instead of marking every watch as failing.
+            ordered_buckets = []
+
     if not ordered_buckets:
-        # Nothing due: don't record an empty job every 5 minutes.
+        # Nothing due (or no search account yet): don't record an empty job every 5 minutes.
         return {
             "job_id": None,
             "due_watches": 0,

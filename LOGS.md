@@ -890,3 +890,16 @@ Resolve why automated Playwright searches on `https://www.goindigo.in/` showed `
 - Route-clubbing cron test: the search spy now forwards all arguments (corporate code, account role).
 - Gmail OTP auto-relogin and async job OTP pause/resume tests: rewritten for the Phase 2 rule that only the secondary search account searches fares, so session expiry and OTP prompts now belong to `search_pricing`. The relogin test also asserts the main account is never used for search.
 - `pytest -q`: 29 passed, 0 failed. Lint clean on tests and scripts.
+
+## Iteration 41 - IndiGo partner login error, sandbox warning, idle scheduler
+
+### Last update
+
+`2026-12-18 IST` - Commit: `pending` - `fix: clear IndiGo login error, keep Chrome sandbox, wait for search account`
+
+### Expected change and Functioning
+
+- Connecting the main account on access.goindigo.in showed IndiGo's "Something went wrong, please try again." after Login. The cause is not visible to the app (the partner portal's login call is outside the captured API origins). The connector now reports it separately from wrong-password errors and warns against repeated retries (account lockout risk).
+- Chrome is launched with its normal security sandbox (`chromium_sandbox=True`); removes the "--no-sandbox" warning bar. Launch verified on the office laptop with a blank page.
+- The scheduler no longer runs checks while the secondary search account is not connected, so watches stop turning "Failing" with SEARCH_ACCOUNT_NOT_CONNECTED before setup is finished.
+- `pytest -q`: 29 passed.
