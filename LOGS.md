@@ -853,3 +853,40 @@ Resolve why automated Playwright searches on `https://www.goindigo.in/` showed `
 - `app/monitor.py`: early return in `run_scheduler_tick` when nothing is due.
 - Verification: launcher smoke test in fixture mode on a spare port (health, dashboard, SPA route, static asset, API 404, path-traversal attempt returns the SPA shell, second launch exits and reuses the running instance); `.env` key substitution tested in a scratch folder; new desktop-mode test; `pytest -q` 24 passed, 4 pre-existing failures unchanged.
 - Not run: `setup.ps1` / shortcut creation on this machine (they change the user's Start-up folder and install packages); no system-tray icon yet.
+
+## Iteration 39 - Phase 5: pilot tooling (one week on real PNRs)
+
+### Last update
+
+`2026-12-18 IST` - Commit: `pending` - `feat: pilot tracking, alert review and go/no-go report`
+
+### Expected change and Functioning
+
+- Every price check now writes a `price_watch_check_events` row (checked, price_dropped, no_matching_offer, failure code, blocked:*), so a week of live running can be measured.
+- Price-drop cards get **Confirmed** / **Wrong alert** buttons (with an optional note) so staff record whether IndiGo really shows the saving; `POST /api/v1/price-watches/{id}/review`.
+- `scripts/pilot_report.py --days 7`: go / no-go against the PILOT.md criteria (0 blocks, >=90% checks returned fares, <=20% no-match, >=80% daily coverage, >=5 reviewed drops, >=90% correct); saves to `pilot_reports/`.
+- `scripts/inspect_search_samples.py`: compares IndiGo's returned fare-type codes with the bookings' codes and warns when they never match (the main Phase 3 assumption).
+- `PILOT.md`: setup checklist, daily 10-minute routine, go / no-go table and tuning guide.
+
+### Edits made
+
+- `app/db.py` + `alembic/versions/0005_price_watch_pilot.py`: check-event table, review fields (SQLite auto-upgrade verified on a copy of the local DB).
+- `app/monitor.py`: `record_check_event` from evaluation, failures and breaker blocks (office-hours deferrals are not recorded).
+- `app/main.py`, `src/lib/api.ts`, `PriceWatchCard.tsx`, `PriceWatchPage.tsx`: review endpoint and buttons.
+- `.gitignore`: `pilot_reports/`, `validation_runs/`, `logs/` (contain PNRs).
+- Tests: new pilot test (events, review endpoint, report, sample summary). `pytest -q` 25 passed, the 4 pre-existing failures unchanged.
+- The pilot itself has not run: it needs the secondary account connected and a week of live checks on the office laptop.
+
+## Iteration 40 - Fix the 4 long-standing test failures
+
+### Last update
+
+`2026-12-18 IST` - Commit: `pending` - `test: fix stale tests so the suite is green`
+
+### Expected change and Functioning
+
+- No app code changed: all 4 failures were out-of-date tests.
+- Explore-destination redirect test: the fake page lacked `count()`, which the CAPTCHA check needs.
+- Route-clubbing cron test: the search spy now forwards all arguments (corporate code, account role).
+- Gmail OTP auto-relogin and async job OTP pause/resume tests: rewritten for the Phase 2 rule that only the secondary search account searches fares, so session expiry and OTP prompts now belong to `search_pricing`. The relogin test also asserts the main account is never used for search.
+- `pytest -q`: 29 passed, 0 failed. Lint clean on tests and scripts.

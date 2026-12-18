@@ -338,6 +338,10 @@ class PriceWatch(Base):
     product_class: Mapped[str | None] = mapped_column(String(8))
     # True when booked_amount is an even split of a multi-journey PNR (no automatic alerts).
     booked_fare_estimated: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Pilot review of a price-drop result: "confirmed" or "wrong_alert" (checked on IndiGo).
+    review_verdict: Mapped[str | None] = mapped_column(String(20))
+    review_note: Mapped[str | None] = mapped_column(Text)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     booked_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
     currency: Mapped[str] = mapped_column(String(8), default="INR")
     status: Mapped[str] = mapped_column(String(24), default="active", index=True)
@@ -371,6 +375,24 @@ class PriceWatchSnapshot(Base):
     raw_fare_meta: Mapped[dict | None] = mapped_column(
         JSON().with_variant(JSONB, "postgresql")
     )
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+
+
+class PriceWatchCheckEvent(Base):
+    """One row per price check outcome (ok, no match, failure, block) for pilot reporting."""
+
+    __tablename__ = "price_watch_check_events"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True, default=new_id)
+    watch_id: Mapped[str] = mapped_column(
+        String(24), ForeignKey("price_watches.id", ondelete="CASCADE"), index=True
+    )
+    pnr: Mapped[str] = mapped_column(String(24), default="")
+    outcome: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    detail: Mapped[str | None] = mapped_column(Text)
+    checked_amount: Mapped[int | None] = mapped_column(BigInteger)
+    price_delta: Mapped[int | None] = mapped_column(BigInteger)
+    alert_sent: Mapped[bool] = mapped_column(Boolean, default=False)
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
 
 
@@ -423,6 +445,9 @@ _SQLITE_MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("pax_count", "INTEGER DEFAULT 1"),
         ("product_class", "VARCHAR(8)"),
         ("booked_fare_estimated", "BOOLEAN DEFAULT 0"),
+        ("review_verdict", "VARCHAR(20)"),
+        ("review_note", "TEXT"),
+        ("reviewed_at", "DATETIME"),
     ),
     "job_runs": (
         ("buckets_total", "INTEGER DEFAULT 0"),

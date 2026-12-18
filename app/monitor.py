@@ -36,6 +36,7 @@ from app.db import (
     OtpInbox,
     PnrWatch,
     PriceWatch,
+    PriceWatchCheckEvent,
     PriceWatchSnapshot,
     VendorConnection,
     decrypt_secret,
@@ -1075,6 +1076,12 @@ def run_monitoring_cycle(
                 db.commit()
                 raise
             except CircuitOpenError as exc:
+                if exc.status_label != "outside_office_hours":
+                    for blocked in bucket_watches:
+                        if isinstance(blocked, PriceWatch):
+                            record_check_event(
+                                db, blocked, f"blocked:{exc.status_label}", detail=str(exc)
+                            )
                 job.items_total = len(due_watches)
                 job.items_succeeded = succeeded
                 job.items_failed = failed
@@ -1288,6 +1295,32 @@ def classify_watch_failure(reason: str) -> tuple[str, str]:
     return ("SUPPLIER_ERROR", reason)
 
 
+def record_check_event(
+    db: Session,
+    watch: PriceWatch,
+    outcome: str,
+    *,
+    detail: str | None = None,
+    checked_amount: int | None = None,
+    price_delta: int | None = None,
+    alert_sent: bool = False,
+    now: datetime | None = None,
+) -> None:
+    """Append one pilot-tracking row for a price check (caller commits)."""
+    db.add(
+        PriceWatchCheckEvent(
+            watch_id=watch.id,
+            pnr=watch.pnr,
+            outcome=outcome,
+            detail=(detail or "")[:1000] or None,
+            checked_amount=checked_amount,
+            price_delta=price_delta,
+            alert_sent=alert_sent,
+            checked_at=now or utc_now(),
+        )
+    )
+
+
 def record_price_watch_failure(
     db: Session,
     watch: PriceWatch,
@@ -1305,6 +1338,7 @@ def record_price_watch_failure(
     watch.next_check_at = compute_adaptive_next_check_at(watch.depart_at, ref_now)
     if watch.consecutive_failures >= 3:
         watch.status = "failing"
+    record_check_event(db, watch, failure_code, detail=failure_reason, now=ref_now)
     db.commit()
 
 
@@ -1355,6 +1389,14 @@ def evaluate_price_watch_against_offers(
     watch.next_check_at = compute_adaptive_next_check_at(watch.depart_at, ref_now)
 
     if best is None:
+        record_check_event(
+            db,
+            watch,
+            "no_matching_offer",
+            detail=f"{len(offers)} live offer(s), none with the same flight / fare type "
+            f"{watch.product_class or '-'} / corporate code",
+            now=ref_now,
+        )
         db.commit()
         return {"watch_id": watch.id, "pnr": watch.pnr, "status": "no_matching_offer"}
 
@@ -1460,6 +1502,20 @@ def evaluate_price_watch_against_offers(
     elif watch.status in ("price_dropped", "failing"):
         watch.status = "active"
 
+    record_check_event(
+        db,
+        watch,
+        "price_dropped" if watch.status == "price_dropped" else "checked",
+        detail=(
+            "booked fare estimated (multi-journey): alert suppressed"
+            if watch.status == "price_dropped" and watch.booked_fare_estimated
+            else None
+        ),
+        checked_amount=checked_amount,
+        price_delta=price_delta,
+        alert_sent=alert_sent,
+        now=ref_now,
+    )
     db.commit()
     return {
         "watch_id": watch.id,
@@ -1597,6 +1653,10 @@ def run_scheduler_tick(
             paused_suppliers.add(supplier_code)
             deferred_by_breaker += len(items)
             job.error_summary = str(exc)
+            if exc.status_label != "outside_office_hours":
+                for pw, _ in items:
+                    record_check_event(db, pw, f"blocked:{exc.status_label}", detail=str(exc), now=now)
+                db.commit()
             continue
         except PortalOtpRequiredError as exc:
             for pw, _ in items:

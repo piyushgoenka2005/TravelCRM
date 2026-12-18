@@ -40,3 +40,8 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# Pilot outputs (contain PNRs)
+pilot_reports/
+validation_runs/
+logs/

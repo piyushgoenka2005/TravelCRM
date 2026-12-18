@@ -1,4 +1,15 @@
-import { AlertCircle, CheckCircle2, History, Pause, Play, RefreshCw, Trash2, TrendingDown } from "lucide-react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  History,
+  Pause,
+  Play,
+  RefreshCw,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  TrendingDown,
+} from "lucide-react";
 import { formatMinorCurrency, SaaSPriceWatchItem } from "../lib/api";
 
 interface PriceWatchCardProps {
@@ -9,6 +20,7 @@ interface PriceWatchCardProps {
   onResolveFailure: (watch: SaaSPriceWatchItem) => void;
   onViewSnapshots: (watch: SaaSPriceWatchItem) => void;
   onDelete: (watchId: string) => void;
+  onReview?: (watch: SaaSPriceWatchItem, verdict: "confirmed" | "wrong_alert" | "clear") => void;
 }
 
 function formatIstShort(iso?: string | null): string {
@@ -36,6 +48,7 @@ export function PriceWatchCard({
   onResolveFailure,
   onViewSnapshots,
   onDelete,
+  onReview,
 }: PriceWatchCardProps) {
   const hasSavings = watch.price_delta != null && watch.price_delta > 0;
   const isDropped = watch.status === "price_dropped";
@@ -200,6 +213,52 @@ export function PriceWatchCard({
               <CheckCircle2 className="h-3 w-3" />
               Resolve Failure
             </button>
+          )}
+
+          {onReview && (isDropped || watch.review_verdict) && (
+            watch.review_verdict ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onReview(watch, "clear")}
+                title={watch.review_note ?? "Click to clear the review"}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${
+                  watch.review_verdict === "confirmed"
+                    ? "border border-emerald-200 bg-emerald-50 text-emerald-700"
+                    : "border border-red-200 bg-red-50 text-red-700"
+                }`}
+              >
+                {watch.review_verdict === "confirmed" ? (
+                  <ThumbsUp className="h-3 w-3" />
+                ) : (
+                  <ThumbsDown className="h-3 w-3" />
+                )}
+                {watch.review_verdict === "confirmed" ? "Confirmed" : "Wrong alert"}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onReview(watch, "confirmed")}
+                  title="You checked IndiGo and the lower fare is real"
+                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50"
+                >
+                  <ThumbsUp className="h-3 w-3" />
+                  Confirmed
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onReview(watch, "wrong_alert")}
+                  title="IndiGo does not show this saving for the same flight and fare"
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-red-700 hover:bg-red-50"
+                >
+                  <ThumbsDown className="h-3 w-3" />
+                  Wrong alert
+                </button>
+              </>
+            )
           )}
 
           <button

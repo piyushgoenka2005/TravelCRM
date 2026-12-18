@@ -37,6 +37,7 @@ import {
   PriceWatchKpis,
   PriceWatchSnapshotItem,
   recheckSaaSPriceWatch,
+  reviewSaaSPriceWatch,
   runPriceWatchSchedulerTick,
   SaaSPriceWatchItem,
   describePnrReportSync,
@@ -380,6 +381,26 @@ export function PriceWatchPage() {
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to resolve status");
+    } finally {
+      setCardBusyId(null);
+    }
+  }
+
+  async function handleReview(
+    watch: SaaSPriceWatchItem,
+    verdict: "confirmed" | "wrong_alert" | "clear"
+  ) {
+    let note: string | undefined;
+    if (verdict === "wrong_alert") {
+      note = window.prompt(`What did IndiGo show for ${watch.pnr}? (optional)`) ?? undefined;
+    }
+    setCardBusyId(watch.id);
+    setError(null);
+    try {
+      await reviewSaaSPriceWatch(watch.id, verdict, note);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Saving review failed");
     } finally {
       setCardBusyId(null);
     }
@@ -771,6 +792,7 @@ export function PriceWatchPage() {
                 onTogglePause={handleTogglePause}
                 onResolveFailure={handleResolveFailure}
                 onViewSnapshots={handleOpenSnapshots}
+                onReview={handleReview}
                 onDelete={handleDeleteWatch}
               />
             ))}

@@ -5,7 +5,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 import app.db as db_module
@@ -146,6 +146,10 @@ def test_flight_search_redirect_from_explore_destination_returns_to_homepage(
     class _Locator:
         def __init__(self, selector: str) -> None:
             self.selector = selector
+
+        def count(self) -> int:
+            # The block check looks for CAPTCHA iframes; this fake page has none.
+            return 0
 
         def wait_for(self, *, state: str, timeout: int) -> None:
             assert self.selector == ".search-widget-form-body__from"
@@ -375,22 +379,12 @@ def test_cron_clubs_same_route_and_date_into_single_search(
     search_calls: list[tuple[str, str, date, str]] = []
     orig_search = CONNECTORS["indigo"].search_flights
 
-    def _spy_search(
-        *,
-        origin: str,
-        destination: str,
-        travel_date: date,
-        cabin: str,
-        session_data: str | None = None,
-    ):
-        search_calls.append((origin, destination, travel_date, cabin))
-        return orig_search(
-            origin=origin,
-            destination=destination,
-            travel_date=travel_date,
-            cabin=cabin,
-            session_data=session_data,
+    def _spy_search(**kwargs):
+        # Forward every argument the monitor passes (corporate code, pax, account, ...).
+        search_calls.append(
+            (kwargs["origin"], kwargs["destination"], kwargs["travel_date"], kwargs["cabin"])
         )
+        return orig_search(**kwargs)
 
     monkeypatch.setattr(CONNECTORS["indigo"], "search_flights", _spy_search)
 
@@ -571,12 +565,16 @@ def test_gmail_imap_otp_capture_and_auto_relogin(monkeypatch: pytest.MonkeyPatch
     )
     assert code == "739104"
 
-    # Also verify auto-relogin + main_pnr fare check fallback when session expires mid-check
+    # Search session expires mid-check: only the secondary search account re-logs in
+    # (OTP from the inbox) and searches again; the main booking account is never used.
+    monkeypatch.setattr(settings, "indigo_search_requires_login", True)
     orig_search = CONNECTORS["indigo"].search_flights
     attempts = {"count": 0}
+    roles_used: list[str | None] = []
 
     def _flaky_search(**kwargs):
         attempts["count"] += 1
+        roles_used.append(kwargs.get("account_role"))
         if attempts["count"] == 1:
             raise PortalSessionExpiredError("IndiGo session signed out.")
         return orig_search(
@@ -585,26 +583,27 @@ def test_gmail_imap_otp_capture_and_auto_relogin(monkeypatch: pytest.MonkeyPatch
             travel_date=kwargs["travel_date"],
             cabin=kwargs["cabin"],
             session_data=kwargs.get("session_data"),
+            account_role=kwargs.get("account_role", "search_pricing"),
         )
 
     monkeypatch.setattr(CONNECTORS["indigo"], "search_flights", _flaky_search)
 
     with TestClient(app) as client:
         _connect_fixture_account(client, "main_pnr", "agency@gmail.com")
+        _connect_fixture_account(client, "search_pricing", "pricing@gmail.com")
         client.post("/api/v1/connectors/indigo/sync-pnrs")
 
-        # Seed unused OTP in webhook inbox for auto-relogin in fixture mode
+        # Seed unused OTP for the search account for auto-relogin in fixture mode
         client.post(
             "/api/v1/webhooks/inbound-email",
             json={
-                "to": "agency@gmail.com",
+                "to": "pricing@gmail.com",
                 "from": "noreply@goindigo.in",
                 "subject": "IndiGo OTP",
                 "text": "OTP is 615243",
             },
         )
 
-        # Should use main_pnr fallback, catch PortalSessionExpiredError, relogin, and succeed
         cron_resp = client.post("/api/v1/cron/check-pnrs?enforce_due=false")
         assert cron_resp.status_code == 200
         body = cron_resp.json()
@@ -612,25 +611,26 @@ def test_gmail_imap_otp_capture_and_auto_relogin(monkeypatch: pytest.MonkeyPatch
         assert body["succeeded"] == 1
         assert body["failed"] == 0
         assert attempts["count"] == 2
+        assert roles_used == ["search_pricing", "search_pricing"]
 
-        # When session expires again WITHOUT a queued webhook/IMAP OTP, return 409 otp_required
+        # When the session expires again WITHOUT a queued OTP, ask for the search account's OTP
         attempts["count"] = 0
         otp_prompt_resp = client.post("/api/v1/cron/check-pnrs?enforce_due=false")
         assert otp_prompt_resp.status_code == 409
         prompt_body = otp_prompt_resp.json()
         assert prompt_body["otp_required"] is True
-        assert prompt_body["account_role"] == "main_pnr"
-        assert prompt_body["otp_email_id"] == "agency@gmail.com"
+        assert prompt_body["account_role"] == "search_pricing"
+        assert prompt_body["otp_email_id"] == "pricing@gmail.com"
 
         # Resending OTP & manually submitting OTP recovers cleanly
         resend_resp = client.post(
             "/api/v1/connectors/indigo/retrigger-otp",
-            json={"account_role": "main_pnr"},
+            json={"account_role": "search_pricing"},
         )
         assert resend_resp.status_code == 200
         verify_resp = client.post(
             "/api/v1/connectors/indigo/verify-otp",
-            json={"account_role": "main_pnr", "otp_code": "889900"},
+            json={"account_role": "search_pricing", "otp_code": "889900"},
         )
         assert verify_resp.status_code == 200
         assert verify_resp.json()["status"] == "connected"
@@ -664,12 +664,15 @@ def test_async_background_job_progress_otp_resume_and_cancel(
             travel_date=kwargs["travel_date"],
             cabin=kwargs["cabin"],
             session_data=kwargs.get("session_data"),
+            account_role=kwargs.get("account_role", "search_pricing"),
         )
 
+    # Search session expiry must pause the job for the secondary search account's OTP.
+    monkeypatch.setattr(settings, "indigo_search_requires_login", True)
     monkeypatch.setattr(CONNECTORS["indigo"], "search_flights", _ordered_search)
 
     with TestClient(app) as client:
-        _connect_fixture_account(client, "main_pnr", "agency@gmail.com")
+        _connect_fixture_account(client, "search_pricing", "pricing@gmail.com")
         later_date = date.today() + timedelta(days=25)
         sooner_date = date.today() + timedelta(days=3)
 
@@ -709,14 +712,14 @@ def test_async_background_job_progress_otp_resume_and_cancel(
         assert polled["status"] == "awaiting_otp"
         assert polled["buckets_total"] == 2
         assert polled["buckets_completed"] == 1
-        assert polled["otp_challenge"]["account_role"] == "main_pnr"
+        assert polled["otp_challenge"]["account_role"] == "search_pricing"
         # Soonest departure was checked first
         assert visited[0] == ("DEL", sooner_date)
 
         # Verify OTP manually and resume only remaining buckets
         v_resp = client.post(
             "/api/v1/connectors/indigo/verify-otp",
-            json={"account_role": "main_pnr", "otp_code": "112233"},
+            json={"account_role": "search_pricing", "otp_code": "112233"},
         )
         assert v_resp.status_code == 200
 
@@ -1555,3 +1558,94 @@ def test_desktop_mode_serves_dashboard_and_keeps_api(tmp_path: Path) -> None:
     result = run_scheduler_once()
     assert result is not None
     assert result["checked"] == 0
+
+
+def test_pilot_events_review_and_report(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import importlib.util
+    import json
+
+    from app.db import PriceWatchCheckEvent
+    from app.monitor import record_price_watch_failure
+
+    monkeypatch.setattr(
+        monitor_module, "send_price_drop_notification", lambda **kw: "in_app"
+    )
+    travel = date.today() + timedelta(days=15)
+    with db_module.SessionLocal() as db:
+        tenant = monitor_module.ensure_default_tenant(db)
+        tenant.default_min_savings_amount = 100_00
+        tenant.default_min_savings_pct = 0.0
+
+        def watch(pnr: str):
+            pw = ensure_price_watch_for_pnr_record(
+                db, tenant=tenant, pnr=pnr, passenger_last_name="RAO",
+                supplier_code="indigo_6e", origin="DEL", destination="BOM",
+                travel_date=travel, flight_number="6E-204", cabin="Economy",
+                paid_fare=9000, corporate_code="CKDIA", is_corporate=True,
+                product_class="F",
+            )
+            db.commit()
+            return pw
+
+        dropped = watch("PILOT1")
+        evaluate_price_watch_against_offers(db, dropped, [_offer(5000, "F")], tenant=tenant)
+        nomatch = watch("PILOT2")
+        evaluate_price_watch_against_offers(db, nomatch, [_offer(5000, "R")], tenant=tenant)
+        failed = watch("PILOT3")
+        record_price_watch_failure(
+            db, failed, failure_code="CORPORATE_FARE_UNAVAILABLE", failure_reason="no corp fares"
+        )
+        outcomes = sorted(e.outcome for e in db.scalars(select(PriceWatchCheckEvent)).all())
+        assert outcomes == ["CORPORATE_FARE_UNAVAILABLE", "no_matching_offer", "price_dropped"]
+        dropped_id = dropped.id
+
+    with TestClient(app) as client:
+        resp = client.post(
+            f"/api/v1/price-watches/{dropped_id}/review",
+            json={"verdict": "wrong_alert", "note": "IndiGo shows 8,900"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["review_verdict"] == "wrong_alert"
+        assert client.post(
+            "/api/v1/price-watches/nope/review", json={"verdict": "confirmed"}
+        ).status_code == 404
+
+    spec = importlib.util.spec_from_file_location("pilot_report", "scripts/pilot_report.py")
+    pilot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pilot)  # type: ignore[union-attr]
+    text, summary = pilot.build_report(7)
+    assert summary["total"] == 3
+    assert summary["no_match"] == 1
+    assert summary["reviewed"] == 1 and summary["precision"] == 0.0
+    assert summary["verdict"] == "NOT YET"
+    assert "IndiGo shows 8,900" in text
+
+    spec = importlib.util.spec_from_file_location("inspect", "scripts/inspect_search_samples.py")
+    inspect_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inspect_mod)  # type: ignore[union-attr]
+    (tmp_path / "s1.json").write_text(
+        json.dumps(
+            {
+                "data": {
+                    "trips": [
+                        {
+                            "journeysAvailable": [
+                                {
+                                    "segments": [{}, {}],
+                                    "passengerFares": [
+                                        {"productClass": "F", "FareClass": "Corp",
+                                         "totalFareAmount": 1, "specialFareCode": "ckdia"}
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    info = inspect_mod.summarize_samples(tmp_path)
+    assert info["classes"]["F"] == 1
+    assert info["special_codes"]["CKDIA"] == 1
+    assert info["connecting_journeys"] == 1

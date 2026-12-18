@@ -172,6 +172,13 @@ class TransactionReportImportRequest(BaseModel):
     csv_text: str = Field(..., min_length=20, max_length=20_000_000)
 
 
+class PriceWatchReviewRequest(BaseModel):
+    """Pilot check of a price-drop result against IndiGo by agency staff."""
+
+    verdict: Literal["confirmed", "wrong_alert", "clear"]
+    note: str | None = Field(default=None, max_length=1000)
+
+
 class PnrWatchCreateRequest(BaseModel):
     pnr: str = Field(..., min_length=4, max_length=24)
     passenger_last_name: str = ""
@@ -260,6 +267,9 @@ def _serialize_price_watch(pw: PriceWatch) -> dict:
         "pax_count": pw.pax_count,
         "product_class": pw.product_class,
         "booked_fare_estimated": pw.booked_fare_estimated,
+        "review_verdict": pw.review_verdict,
+        "review_note": pw.review_note,
+        "reviewed_at": pw.reviewed_at.isoformat() if pw.reviewed_at else None,
         "booked_amount": pw.booked_amount,
         "currency": pw.currency,
         "status": pw.status,
@@ -1306,6 +1316,27 @@ def update_saas_price_watch_status(
         watch.next_check_at = utc_now()
     else:
         watch.status = payload.action
+    db.commit()
+    db.refresh(watch)
+    return _serialize_price_watch(watch)
+
+
+@app.post("/api/v1/price-watches/{watch_id}/review")
+def review_saas_price_watch(
+    watch_id: str, payload: PriceWatchReviewRequest, db: DbSession
+) -> dict:
+    """Record whether a price drop was confirmed on IndiGo or was a wrong alert."""
+    watch = db.get(PriceWatch, watch_id)
+    if watch is None:
+        raise HTTPException(status_code=404, detail="Price watch not found.")
+    if payload.verdict == "clear":
+        watch.review_verdict = None
+        watch.review_note = None
+        watch.reviewed_at = None
+    else:
+        watch.review_verdict = payload.verdict
+        watch.review_note = (payload.note or "").strip() or None
+        watch.reviewed_at = utc_now()
     db.commit()
     db.refresh(watch)
     return _serialize_price_watch(watch)

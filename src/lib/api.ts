@@ -531,6 +531,9 @@ export interface SaaSPriceWatchItem {
   pax_count?: number;
   product_class?: string | null;
   booked_fare_estimated?: boolean;
+  review_verdict?: "confirmed" | "wrong_alert" | null;
+  review_note?: string | null;
+  reviewed_at?: string | null;
   booked_amount: number;
   currency: string;
   status: "active" | "price_dropped" | "failing" | "paused" | "cancelled" | "changed" | "flown";
@@ -600,6 +603,20 @@ export async function recheckSaaSPriceWatch(
 ): Promise<{ watch: SaaSPriceWatchItem; evaluation?: Record<string, unknown>; error?: string }> {
   const res = await fetch(`${API_BASE}/price-watches/${watchId}/recheck`, { method: "POST" });
   if (!res.ok) throw new Error(await readErrorMessage(res, "Re-check failed"));
+  return res.json();
+}
+
+export async function reviewSaaSPriceWatch(
+  watchId: string,
+  verdict: "confirmed" | "wrong_alert" | "clear",
+  note?: string
+): Promise<SaaSPriceWatchItem> {
+  const res = await fetch(`${API_BASE}/price-watches/${watchId}/review`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ verdict, note: note ?? null }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Saving review failed"));
   return res.json();
 }
 
