@@ -9,9 +9,26 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import app.db as db_module
-from app.connectors.indigo import CONNECTORS, parse_transaction_report_csv
+from app.connectors.indigo import (
+    CONNECTORS,
+    _open_flight_search_page,
+    _parse_flight_search_json,
+    analyze_transaction_report_csv,
+    parse_transaction_report_csv,
+)
+from app.connectors.indigo_guard import (
+    INDIGO_WHITELISTED_ORIGINS,
+    CircuitOpenError,
+    IndiGoCircuitBreaker,
+    IndiGoRateLimiter,
+    ManualWebOtpProvider,
+    RequestPriority,
+    clamp_otp_timeout_seconds,
+    indigo_guard,
+    is_whitelisted_indigo_url,
+)
 from app.connectors.indigo_ndc import ndc_connector, request_with_retry
-from app.db import Base, NdcConnection, encrypt_secret, settings
+from app.db import Base, NdcConnection, PriceWatch, encrypt_secret, settings
 from app.main import app
 from app.monitor import IST_TZ, next_ist_check_slot
 
@@ -34,9 +51,12 @@ def isolated_test_env(
     monkeypatch.setattr(settings, "ndc_mode", "fixture")
 
     Base.metadata.create_all(bind=test_engine)
+    indigo_guard.circuit_breaker.reset_manual()
+    indigo_guard.set_status("idle", None)
     try:
         yield
     finally:
+        indigo_guard.circuit_breaker.reset_manual()
         test_engine.dispose()
 
 
@@ -66,6 +86,52 @@ def _connect_fixture_account(client: TestClient, role: str, email: str) -> None:
     assert hook.json()["otp_caught"] is True
 
 
+def test_flight_search_redirect_from_explore_destination_returns_to_homepage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Response:
+        status = 200
+
+    class _Page:
+        def __init__(self) -> None:
+            self.url = ""
+            self.visited: list[str] = []
+
+        def goto(self, url: str, **_kwargs) -> _Response:
+            self.visited.append(url)
+            self.url = (
+                "https://www.goindigo.in/explore-destination.html"
+                if len(self.visited) == 1
+                else url
+            )
+            return _Response()
+
+        def inner_text(self, _selector: str) -> str:
+            return ""
+
+        def locator(self, selector: str) -> "_Locator":
+            return _Locator(selector)
+
+    class _Locator:
+        def __init__(self, selector: str) -> None:
+            self.selector = selector
+
+        def wait_for(self, *, state: str, timeout: int) -> None:
+            assert self.selector == ".search-widget-form-body__from"
+            assert state == "visible"
+            assert timeout == 15000
+
+    monkeypatch.setattr(settings, "indigo_search_url", "https://www.goindigo.in/")
+    page = _Page()
+
+    _open_flight_search_page(page)
+
+    assert page.visited == [
+        "https://www.goindigo.in/",
+        "https://www.goindigo.in/",
+    ]
+
+
 def test_health_endpoint() -> None:
     with TestClient(app) as client:
         resp = client.get("/api/v1/health")
@@ -73,7 +139,7 @@ def test_health_endpoint() -> None:
         assert resp.json()["status"] == "ok"
 
 
-def test_disconnected_indigo_accounts_reject_sync_and_search() -> None:
+def test_disconnected_indigo_accounts_allow_unauthenticated_search() -> None:
     with TestClient(app) as client:
         sync_resp = client.post("/api/v1/connectors/indigo/sync-pnrs")
         assert sync_resp.status_code == 409
@@ -88,9 +154,66 @@ def test_disconnected_indigo_accounts_reject_sync_and_search() -> None:
                 "destination": "DEL",
                 "travel_date": str(date.today() + timedelta(days=7)),
                 "cabin": "Economy",
+                "flight_number": "6E-204",
+                "pax_count": 2,
             },
         )
-        assert search_resp.status_code == 409
+        assert search_resp.status_code == 200
+        results = search_resp.json()["results"]
+        assert len(results) == 1
+        assert results[0]["flight_number"] == "6E-204"
+        assert results[0]["comparison_status"] == "incomplete"
+
+
+def test_indigo_parser_matches_exact_flight_and_marks_multi_pax_incomparable() -> None:
+    def journey(flight_number: str) -> dict:
+        return {
+            "isSold": False,
+            "designator": {
+                "origin": "CCU",
+                "destination": "DEL",
+                "departure": "2030-01-15T07:30:00+05:30",
+                "arrival": "2030-01-15T09:50:00+05:30",
+            },
+            "segments": [
+                {"identifier": {"carrierCode": "6E", "identifier": flight_number}}
+            ],
+            "passengerFares": [
+                {
+                    "isActive": True,
+                    "totalFareAmount": 4850,
+                    "productClass": "R",
+                    "FareClass": "Economy",
+                }
+            ],
+        }
+
+    offers = _parse_flight_search_json(
+        {
+            "data": {
+                "trips": [
+                    {
+                        "journeysAvailable": [
+                            journey("204"),
+                            journey("618"),
+                        ]
+                    }
+                ]
+            }
+        },
+        origin="CCU",
+        destination="DEL",
+        travel_date=date(2030, 1, 15),
+        cabin="Economy",
+        flight_number="6E-204",
+        passenger_count=2,
+    )
+
+    assert len(offers) == 1
+    assert offers[0].flight_number == "6E-204"
+    assert offers[0].departure_time.date() == date(2030, 1, 15)
+    assert offers[0].total_fare == 4850
+    assert offers[0].comparison_status == "incomplete"
 
 
 def test_dual_account_indigo_connect_and_otp_webhook() -> None:
@@ -192,14 +315,14 @@ def test_transaction_report_csv_parser_handles_multi_leg_pax_and_cancellations()
     past_dep = (date.today() - timedelta(days=3)).strftime("%d-%b-%Y 08:00:00 AM")
 
     sample_csv = (
-        "RecordLocator,PaymentStatus,PaymentAmount,PaxCount,Name1,ProductClass,Total,"
+        "RecordLocator,PaymentStatus,PaymentAmount,PaxCount,Name1,ProductClass,Total,BaseFare,"
         "OtherSSRTotal,SEAT,FFWD,INFT,CNX,CXL,First Leg,First Leg Flight No,First Leg Dep Date,"
         "Second Leg,Second Leg Flight No,Second Leg Dep Date\n"
-        f"PNR001,Approved,24000,2,Ravi Sharma,F,24000,0,1000,0,0,0,0,"
+        f"PNR001,Approved,24000,2,Ravi Sharma,F,24000,20000,0,1000,0,0,0,0,"
         f"DEL-BOM, 204,{future_1},BOM-DEL,618,{future_2}\n"
-        f"PNR002,Approved,8000,1,Asha Rao,F,8000,0,0,0,0,0,0,CCU-DEL,204,{future_1},,,\n"
-        f"PNR002,Approved,-8000,1,Asha Rao,F,0,0,0,0,0,0,0,CCU-DEL,204,{future_1},,,\n"
-        f"PNR003,Approved,5000,1,Old Trip,F,5000,0,0,0,0,0,0,DEL-BOM,204,{past_dep},,,\n"
+        f"PNR002,Approved,8000,1,Asha Rao,F,8000,7000,0,0,0,0,0,0,CCU-DEL,204,{future_1},,,\n"
+        f"PNR002,Approved,-8000,1,Asha Rao,F,-8000,-7000,0,0,0,0,0,0,CCU-DEL,204,{future_1},,,\n"
+        f"PNR003,Approved,5000,1,Old Trip,F,5000,4000,0,0,0,0,0,0,DEL-BOM,204,{past_dep},,,\n"
     )
 
     records = parse_transaction_report_csv(sample_csv)
@@ -586,9 +709,444 @@ def test_async_background_job_progress_otp_resume_and_cancel(
         assert resumed["items_succeeded"] == 1
         # Already-checked SOON01 bucket was skipped; only LATER1 ran
         assert visited == [("CCU", later_date)]
+        checked_items = client.get("/api/v1/price-watches").json()["items"]
+        assert len(checked_items) == 2
+        assert all(item["current_amount"] is not None for item in checked_items)
+        assert all(item["price_delta"] is not None for item in checked_items)
+        for item in checked_items:
+            snapshots = client.get(f"/api/v1/price-watches/{item['id']}/snapshots").json()
+            assert len(snapshots) == 1
 
         # Cancel endpoint marks completed job or non-running job cleanly
         cancel_resp = client.post(f"/api/v1/jobs/{resume_id}/cancel")
         assert cancel_resp.status_code == 200
 
 
+def test_indigo_web_guard_whitelist_breaker_limiter_and_endpoints() -> None:
+    import threading
+    import time as py_time
+
+    # 1) Exact 6 whitelisted origins
+    assert len(INDIGO_WHITELISTED_ORIGINS) == 6
+    for origin in INDIGO_WHITELISTED_ORIGINS:
+        assert is_whitelisted_indigo_url(f"{origin}/v1/availability") is True
+    assert is_whitelisted_indigo_url("https://evil.goindigo.in.attacker.com/test") is False
+    assert is_whitelisted_indigo_url("https://www.google.com") is False
+
+    # 2) Exponential backoff circuit breaker: 5m -> 15m -> 30m (capped)
+    fake_now = {"t": 1000.0}
+    breaker = IndiGoCircuitBreaker(clock=lambda: fake_now["t"])
+    assert breaker.record_block(status_code=429) == 300
+    assert breaker.record_block(body_text="Your access has been restricted") == 900
+    assert breaker.record_block(status_code=403) == 1800
+    assert breaker.record_block(body_text="Access Denied") == 1800
+    with pytest.raises(CircuitOpenError):
+        breaker.assert_closed()
+    breaker.reset_manual()
+    assert breaker.is_open() is False
+
+    # 3) Priority rate limiter: concurrency=1 & LIVE_USER preempts BACKGROUND
+    assert indigo_guard.rate_limiter.max_per_minute == 3
+    assert indigo_guard.rate_limiter.min_cooldown_ms == 15000
+    assert indigo_guard.rate_limiter.max_cooldown_ms == 25000
+    limiter = IndiGoRateLimiter(
+        circuit_breaker=breaker,
+        min_cooldown_ms=0,
+        max_cooldown_ms=0,
+        jitter_min_ms=0,
+        jitter_max_ms=0,
+    )
+    order: list[str] = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def _holder() -> None:
+        started.set()
+        release.wait(timeout=2.0)
+        order.append("holder")
+
+    t1 = threading.Thread(
+        target=lambda: limiter.run(_holder, priority=RequestPriority.BACKGROUND, apply_pacing=False)
+    )
+    t1.start()
+    assert started.wait(timeout=1.0)
+    py_time.sleep(0.05)
+
+    t_bg = threading.Thread(
+        target=lambda: limiter.run(
+            lambda: order.append("bg"), priority=RequestPriority.BACKGROUND, apply_pacing=False
+        )
+    )
+    t_live = threading.Thread(
+        target=lambda: limiter.run(
+            lambda: order.append("live"), priority=RequestPriority.LIVE_USER, apply_pacing=False
+        )
+    )
+    t_bg.start()
+    py_time.sleep(0.02)
+    t_live.start()
+    py_time.sleep(0.05)
+    release.set()
+    t1.join(timeout=2.0)
+    t_bg.join(timeout=2.0)
+    t_live.join(timeout=2.0)
+    assert order == ["holder", "live", "bg"]
+
+    # 4) Manual OTP provider & configurable timeout bounds
+    provider = ManualWebOtpProvider()
+    assert provider.auto_capture_otp(account_role="main_pnr", login_id="ID", email_id="a@b.com") is None
+    assert clamp_otp_timeout_seconds(30) == 120
+    assert clamp_otp_timeout_seconds(600) == 300
+
+    # 5) Web guard endpoints
+    with TestClient(app) as client:
+        guard = client.get("/api/v1/connectors/indigo/guard-status")
+        assert guard.status_code == 200
+        g_body = guard.json()
+        assert g_body["session_partition"] == "persist:b2c-indigo"
+        assert g_body["rate_limiter"]["concurrency"] == 1
+        assert g_body["rate_limiter"]["max_per_minute"] == 3
+        assert g_body["rate_limiter"]["max_per_hour"] == 60
+        assert len(g_body["whitelisted_origins"]) == 6
+
+        indigo_guard.trip_block(status_code=429)
+        opened = client.get("/api/v1/connectors/indigo/guard-status").json()
+        assert opened["circuit_breaker"]["state"] == "open"
+        assert opened["circuit_breaker"]["status_label"] == "rate_limited"
+
+        reset_resp = client.post("/api/v1/connectors/indigo/reset-cooldown")
+        assert reset_resp.status_code == 200
+        assert reset_resp.json()["circuit_breaker"]["state"] == "closed"
+
+        mb_resp = client.post(
+            "/api/v1/connectors/indigo/manage-booking",
+            json={"pnr": "Q7C9KL", "last_name": "KHAITAN"},
+        )
+        assert mb_resp.status_code == 200
+        assert mb_resp.json()["result"]["pnr"] == "Q7C9KL"
+
+
+def test_saas_price_watch_dedup_adaptive_snapshots_failure_streak_and_breaker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.monitor import compute_adaptive_next_check_at
+
+    # 1) Adaptive frequency: <7d => 4-6h vs >7d => 12-24h
+    now = datetime.now(UTC)
+    near_next = compute_adaptive_next_check_at(now + timedelta(days=3), now, apply_jitter=False)
+    far_next = compute_adaptive_next_check_at(now + timedelta(days=20), now, apply_jitter=False)
+    assert timedelta(hours=4) <= (near_next - now) <= timedelta(hours=6)
+    assert timedelta(hours=12) <= (far_next - now) <= timedelta(hours=24)
+
+    with TestClient(app) as client:
+        _connect_fixture_account(client, "search_pricing", "otp+pricing@example.com")
+
+        # Feature gate check
+        off_resp = client.patch(
+            "/api/v1/tenants/current",
+            json={"price_watch_enabled": False},
+        )
+        assert off_resp.status_code == 200
+        gated_resp = client.post(
+            "/api/v1/price-watches",
+            json={
+                "booking_ref": "BK-GATED",
+                "supplier_code": "indigo_6e",
+                "pnr": "GATE01",
+                "flight_number": "6E-204",
+                "origin": "DEL",
+                "destination": "BOM",
+                "depart_at": (now + timedelta(days=5)).isoformat(),
+                "cabin_class": "Economy",
+                "booked_amount": 650000,
+                "currency": "INR",
+            },
+        )
+        assert gated_resp.status_code == 403
+        assert client.patch("/api/v1/tenants/current", json={"price_watch_enabled": True}).status_code == 200
+
+        # Enroll two watches on same route/date to verify deduplicated scheduler tick
+        depart_dt = (now + timedelta(days=5)).isoformat()
+        for pnr, flt in [("SAAS01", "6E-204"), ("SAAS02", "6E-618")]:
+            created = client.post(
+                "/api/v1/price-watches",
+                json={
+                    "booking_ref": f"BK-{pnr}",
+                    "supplier_code": "indigo_6e",
+                    "pnr": pnr,
+                    "passenger_last_name": "KUMAR",
+                    "flight_number": flt,
+                    "origin": "CCU",
+                    "destination": "DEL",
+                    "depart_at": depart_dt,
+                    "cabin_class": "Economy",
+                    "booked_amount": 650000,
+                    "currency": "INR",
+                },
+            )
+            assert created.status_code == 201
+
+        with db_module.SessionLocal() as db:
+            source = db.query(PriceWatch).filter_by(pnr="SAAS01").first()
+            assert source is not None
+            db.add(
+                PriceWatch(
+                    tenant_id=source.tenant_id,
+                    booking_id=source.booking_id,
+                    booking_ref=source.booking_ref,
+                    service_type=source.service_type,
+                    supplier_code=source.supplier_code,
+                    pnr=source.pnr,
+                    passenger_last_name=source.passenger_last_name,
+                    flight_number=source.flight_number,
+                    origin=source.origin,
+                    destination=source.destination,
+                    depart_at=source.depart_at,
+                    arrive_at=source.arrive_at,
+                    cabin_class=source.cabin_class,
+                    corporate_code=source.corporate_code,
+                    is_corporate=source.is_corporate,
+                    booked_amount=source.booked_amount,
+                    currency=source.currency,
+                    status=source.status,
+                    next_check_at=source.next_check_at,
+                )
+            )
+            db.commit()
+
+        before_tick = client.get("/api/v1/price-watches").json()
+        assert before_tick["kpis"]["total_count"] == 2
+        assert len(before_tick["items"]) == 2
+
+        calls = {"count": 0}
+        orig_search = CONNECTORS["indigo"].search_flights
+
+        def _spy_search(**kwargs):
+            calls["count"] += 1
+            return orig_search(
+                origin=kwargs["origin"],
+                destination=kwargs["destination"],
+                travel_date=kwargs["travel_date"],
+                cabin=kwargs["cabin"],
+                session_data=kwargs.get("session_data"),
+            )
+
+        monkeypatch.setattr(CONNECTORS["indigo"], "search_flights", _spy_search)
+
+        tick_resp = client.post("/api/v1/price-watches/scheduler/tick?enforce_due=false")
+        assert tick_resp.status_code == 200
+        tick_body = tick_resp.json()
+        assert tick_body["due_watches"] == 2
+        assert tick_body["deduplicated_lookups"] == 1
+        assert calls["count"] == 1
+
+        list_body = client.get("/api/v1/price-watches?status=price_dropped").json()
+        assert list_body["kpis"]["price_dropped_count"] == 2
+        assert list_body["kpis"]["total_potential_savings_minor"] > 0
+        w1 = list_body["items"][0]
+        assert w1["status"] == "price_dropped"
+        assert w1["price_delta"] > 0
+
+        snaps = client.get(f"/api/v1/price-watches/{w1['id']}/snapshots").json()
+        assert len(snaps) == 1
+        assert snaps[0]["raw_fare_meta"]["flight_number"] in ("6E-204", "6E-618")
+
+        # 3 consecutive failures transition to 'failing'; breaker deferral does NOT
+        def _failing_search(**kwargs):
+            raise RuntimeError("Invalid PNR or expired credentials")
+
+        monkeypatch.setattr(CONNECTORS["indigo"], "search_flights", _failing_search)
+        for _ in range(3):
+            r = client.post(f"/api/v1/price-watches/{w1['id']}/recheck")
+            assert r.status_code == 200
+
+        failing_list = client.get("/api/v1/price-watches?status=failing").json()
+        assert failing_list["kpis"]["failing_count"] >= 1
+        failing_item = next(i for i in failing_list["items"] if i["id"] == w1["id"])
+        assert failing_item["consecutive_failures"] == 3
+        assert failing_item["failure_code"] == "CREDENTIALS_EXPIRED"
+
+        # Resolve failure cleanly resets state
+        resolved = client.patch(
+            f"/api/v1/price-watches/{w1['id']}/status", json={"action": "resolve"}
+        )
+        assert resolved.status_code == 200
+        assert resolved.json()["status"] == "active"
+        assert resolved.json()["consecutive_failures"] == 0
+
+        # Circuit breaker deferral leaves consecutive_failures untouched at 0
+        indigo_guard.trip_block(status_code=429)
+        deferred_tick = client.post("/api/v1/price-watches/scheduler/tick?enforce_due=false").json()
+        assert deferred_tick["deferred_by_breaker"] >= 1
+        after_breaker = client.get(f"/api/v1/price-watches?q={w1['pnr']}").json()["items"][0]
+        assert after_breaker["consecutive_failures"] == 0
+
+    from app.connectors.indigo import _is_target_closed_error
+
+    assert _is_target_closed_error(
+        RuntimeError("IndiGo flight search failed: Page.goto: Target page, context or browser has been closed")
+    )
+    assert not _is_target_closed_error(RuntimeError("Invalid PNR"))
+
+
+
+
+_REPORT_HEADER = (
+    "Transaction Date,PaymentDtm,RecordLocator,PaymentStatus,PaymentAmount,PaxCount,Name1,"
+    "ProductClass,BookingPromoCode,Total,BaseFare,SEAT,CXL,CNX,"
+    "First Leg,First Leg Flight No,First Leg Dep Date,"
+    "Second Leg,Second Leg Flight No,Second Leg Dep Date\n"
+)
+
+
+def _report_row(
+    pnr: str,
+    paid_at: datetime,
+    *,
+    total: float,
+    base: float,
+    legs: list[tuple[str, str, date]],
+    pax: int = 1,
+    promo: str = "ckdia",
+    product_class: str = "F",
+    seat: float = 0,
+    status: str = "Approved",
+) -> str:
+    leg_cells: list[str] = []
+    for route, flight, dep in legs + [("", "", None)] * (2 - len(legs)):  # type: ignore[list-item]
+        leg_cells += [route, flight, dep.strftime("%d-%b-%Y 10:30:00 AM") if dep else ""]
+    return ",".join(
+        [
+            paid_at.strftime("%d-%b-%Y"),
+            paid_at.strftime("%d-%b-%Y %I:%M:%S %p"),
+            pnr,
+            status,
+            str(total),
+            str(pax),
+            "Meera Iyer",
+            product_class,
+            promo,
+            str(total),
+            str(base),
+            str(seat),
+            "0",
+            "0",
+            *leg_cells,
+        ]
+    ) + "\n"
+
+
+def test_transaction_report_merges_rows_per_pnr_and_detects_state() -> None:
+    today = date(2026, 12, 1)
+    booked = datetime(2026, 11, 20, 10, 0)
+    soon = date(2026, 12, 10)
+    later = date(2026, 12, 20)
+    gone = date(2026, 11, 25)
+    csv_text = _REPORT_HEADER + "".join(
+        [
+            # ACTIVE1: booking + later seat add-on + partial refund of an add-on: still active.
+            _report_row("ACTIVE1", booked, total=10000, base=8000, legs=[("DEL-BOM", " 204", soon)], pax=2),
+            _report_row("ACTIVE1", booked + timedelta(hours=2), total=600, base=0, seat=600,
+                        legs=[("DEL-BOM", " 204", soon)], pax=2),
+            _report_row("ACTIVE1", booked + timedelta(days=1), total=-100, base=0,
+                        legs=[("DEL-BOM", " 204", soon)], pax=2),
+            # CANCEL1: base fare fully reversed -> cancelled even though some fee is retained.
+            _report_row("CANCEL1", booked, total=9000, base=7500, legs=[("CCU-BLR", "6717", soon)]),
+            _report_row("CANCEL1", booked + timedelta(days=2), total=-8801, base=-7500,
+                        legs=[("CCU-BLR", "6717", soon)]),
+            # CHANGE1: date change -> latest row carries the new flight/date.
+            _report_row("CHANGE1", booked, total=6000, base=5000, legs=[("BOM-GOI", "311", soon)]),
+            _report_row("CHANGE1", booked + timedelta(days=3), total=-6000, base=-5000,
+                        legs=[("BOM-GOI", "315", later)]),
+            _report_row("CHANGE1", booked + timedelta(days=3, minutes=1), total=7500, base=6200,
+                        legs=[("BOM-GOI", "315", later)]),
+            # OLDBOOK: only a refund inside the report window -> fare unknown, not enrolled.
+            _report_row("OLDBOOK", booked, total=-2500, base=-2000, legs=[("HYD-COK", "6707", later)]),
+            # FLOWN1: already departed.
+            _report_row("FLOWN1", booked, total=5000, base=4000, legs=[("DEL-PNQ", "123", gone)]),
+            # DECLINE: declined payment rows are ignored entirely.
+            _report_row("DECLINE", booked, total=5000, base=4000, legs=[("DEL-PNQ", "124", soon)],
+                        status="Declined"),
+        ]
+    )
+
+    summary = analyze_transaction_report_csv(csv_text, reference_date=today)
+
+    assert summary.is_transaction_report
+    assert summary.active_pnrs == {"ACTIVE1", "CHANGE1"}
+    assert summary.cancelled_pnrs == {"CANCEL1"}
+    assert summary.unknown_fare_pnrs == {"OLDBOOK"}
+    assert summary.flown_pnrs == {"FLOWN1"}
+
+    by_pnr = {r.pnr: r for r in summary.records}
+    active = by_pnr["ACTIVE1"]
+    # (10000 + 600 - 100 total) - 600 seat add-on = 9900 for 2 pax on 1 leg
+    assert active.paid_fare == 4950.0
+    assert active.pax_count == 2
+    assert active.corporate_code == "CKDIA"
+    assert active.is_corporate is True
+    assert active.fare_family == "F"
+    assert active.cabin == "Economy"
+
+    changed = by_pnr["CHANGE1"]
+    assert (changed.flight_number, changed.travel_date) == ("6E-315", later)
+    assert changed.paid_fare == 7500.0
+
+
+def test_non_report_csv_is_rejected_by_import_endpoint() -> None:
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/connectors/indigo/import-transaction-report",
+            json={"csv_text": "Name,Amount\nfoo,1\nbar,2\n"},
+        )
+        assert resp.status_code == 422
+
+
+def test_import_transaction_report_enrols_and_retires_watches() -> None:
+    today = datetime.now(IST_TZ).date()
+    booked = datetime.combine(today - timedelta(days=5), datetime.min.time()) + timedelta(hours=10)
+    first_dep = today + timedelta(days=12)
+    new_dep = today + timedelta(days=20)
+
+    initial = _REPORT_HEADER + "".join(
+        [
+            _report_row("KEEP01", booked, total=8000, base=6500, legs=[("DEL-BOM", "204", first_dep)]),
+            _report_row("CANC01", booked, total=9000, base=7000, legs=[("CCU-DEL", "618", first_dep)]),
+            _report_row("CHNG01", booked, total=5000, base=4000, legs=[("BOM-GOI", "311", first_dep)]),
+        ]
+    )
+    update = initial + "".join(
+        [
+            _report_row("CANC01", booked + timedelta(days=1), total=-8800, base=-7000,
+                        legs=[("CCU-DEL", "618", first_dep)]),
+            _report_row("CHNG01", booked + timedelta(days=2), total=-5000, base=-4000,
+                        legs=[("BOM-GOI", "315", new_dep)]),
+            _report_row("CHNG01", booked + timedelta(days=2, minutes=1), total=5600, base=4500,
+                        legs=[("BOM-GOI", "315", new_dep)]),
+        ]
+    )
+
+    with TestClient(app) as client:
+        first = client.post(
+            "/api/v1/connectors/indigo/import-transaction-report", json={"csv_text": initial}
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["newly_enrolled"] == 3
+        listed = client.get("/api/v1/price-watches").json()["items"]
+        assert {w["pnr"] for w in listed} == {"KEEP01", "CANC01", "CHNG01"}
+        keep = next(w for w in listed if w["pnr"] == "KEEP01")
+        assert keep["corporate_code"] == "CKDIA"
+
+        second = client.post(
+            "/api/v1/connectors/indigo/import-transaction-report", json={"csv_text": update}
+        )
+        assert second.status_code == 200, second.text
+        body = second.json()
+        assert body["retired"] == {"cancelled": 1, "changed": 1, "flown": 0}
+
+        listed = client.get("/api/v1/price-watches").json()["items"]
+        visible = {(w["pnr"], w["flight_number"]) for w in listed}
+        assert visible == {("KEEP01", "6E-204"), ("CHNG01", "6E-315")}
+
+        cancelled = client.get("/api/v1/price-watches", params={"status": "cancelled"}).json()
+        assert [w["pnr"] for w in cancelled["items"]] == ["CANC01"]

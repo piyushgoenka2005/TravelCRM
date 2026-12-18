@@ -197,8 +197,12 @@ class IndiGoNDCConnector(BaseAirlineConnector):
         cabin: str,
         session_data: str | None = None,
         corporate_code: str | None = None,
+        flight_number: str | None = None,
+        passenger_count: int = 1,
     ) -> list[FlightOffer]:
         """Run AirShopping via NDC API (includes corporate fare identification when configured)."""
+        if passenger_count != 1:
+            raise ValueError("The configured IndiGo NDC adapter currently supports one passenger.")
         if settings.ndc_mode == "fixture":
             dep_1 = datetime.combine(travel_date, time(8, 15), tzinfo=UTC)
             dep_2 = datetime.combine(travel_date, time(17, 30), tzinfo=UTC)
@@ -265,6 +269,14 @@ class IndiGoNDCConnector(BaseAirlineConnector):
                         offer_ref=f"ndc_corp_{uuid.uuid4().hex[:8]}",
                     )
                 )
+            if flight_number:
+                target_flight = flight_number.upper().replace(" ", "").replace("-", "")
+                offers = [
+                    offer
+                    for offer in offers
+                    if offer.flight_number.upper().replace(" ", "").replace("-", "")
+                    == target_flight
+                ]
             return offers
 
         ctx = _parse_ndc_session_context(session_data)
@@ -295,7 +307,15 @@ class IndiGoNDCConnector(BaseAirlineConnector):
                 f"IndiGo NDC AirShopping ({url}) returned HTTP {resp.status_code}. "
                 "Verify Phase 0 NDC endpoint paths and schema mapping."
             )
-        return _parse_air_shopping_response(resp.json(), origin, destination, cabin)
+        offers = _parse_air_shopping_response(resp.json(), origin, destination, cabin)
+        if flight_number:
+            target_flight = flight_number.upper().replace(" ", "").replace("-", "")
+            offers = [
+                offer
+                for offer in offers
+                if offer.flight_number.upper().replace(" ", "").replace("-", "") == target_flight
+            ]
+        return offers
 
     def fetch_pnrs(self, *, session_data: str | None = None) -> list[PnrRecord]:
         """Fetch accessible active PNRs/orders via IndiGo NDC API."""

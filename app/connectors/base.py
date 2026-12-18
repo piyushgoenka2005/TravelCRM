@@ -24,9 +24,11 @@ class FlightOffer(BaseModel):
     is_corporate: bool = False
     baggage: str | None = None
     refundable: bool | None = None
+    base_fare: float | None = None
+    taxes: float | None = None
     total_fare: float
     currency: str = "INR"
-    offer_ref: str
+    offer_ref: str | None = None
     comparison_status: Literal["comparable", "incomplete"] = "comparable"
 
 
@@ -66,6 +68,9 @@ class BaseAirlineConnector(ABC):
         travel_date: date,
         cabin: str,
         session_data: str | None = None,
+        corporate_code: str | None = None,
+        flight_number: str | None = None,
+        passenger_count: int = 1,
     ) -> list[FlightOffer]:
         """Search live fares using the connector's pricing session/credentials."""
 

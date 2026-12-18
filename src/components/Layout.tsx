@@ -16,13 +16,15 @@ import { AlertItem, listAlerts } from "../lib/api";
 const topTabs = [
   { to: "/", label: "Home", icon: Home },
   { to: "/search", label: "Search", icon: Search },
-  { to: "/price-watch", label: "Price watch", icon: Activity },
+  { to: "/bookings/price-watch", label: "Price watch", icon: Activity },
   { to: "/connectors", label: "Suppliers", icon: KeyRound },
 ];
 
 function getPageTabTitle(pathname: string): string {
   if (pathname.startsWith("/search")) return "Flight Search";
-  if (pathname.startsWith("/price-watch")) return "Price watch";
+  if (pathname.startsWith("/bookings/price-watch") || pathname.startsWith("/price-watch")) {
+    return "Price watch";
+  }
   if (pathname.startsWith("/connectors")) return "Suppliers";
   return "Home";
 }

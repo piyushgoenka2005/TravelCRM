@@ -12,18 +12,33 @@ from sqlalchemy.orm import Session
 
 import app.db as db_module
 from app.connectors.base import FlightOffer
-from app.connectors.indigo import CONNECTORS, IndigoConnector, extract_otp_from_email
+from app.connectors.indigo import (
+    CONNECTORS,
+    IndigoConnector,
+    analyze_transaction_report_csv,
+    extract_otp_from_email,
+)
+from app.connectors.indigo_guard import (
+    CircuitOpenError,
+    RequestPriority,
+    get_supplier_guard,
+    indigo_guard,
+)
 from app.connectors.indigo_ndc import ndc_connector
 from app.db import (
+    AgencyTenant,
     AlertLog,
     FareHistory,
     JobRun,
     NdcConnection,
     OtpInbox,
     PnrWatch,
+    PriceWatch,
+    PriceWatchSnapshot,
     VendorConnection,
     decrypt_secret,
     encrypt_secret,
+    ensure_default_tenant,
     get_db,
     init_db,
     settings,
@@ -31,16 +46,24 @@ from app.db import (
 )
 from app.imap_otp import normalize_app_password, test_gmail_imap
 from app.monitor import (
+    CLOSED_WATCH_STATUSES,
     PortalOtpRequiredError,
+    apply_transaction_report,
     cancel_monitoring_job,
+    classify_watch_failure,
+    deduplicate_price_watch_rows,
+    ensure_price_watch_for_pnr_record,
+    evaluate_price_watch_against_offers,
     evaluate_watch_against_offers,
     fetch_live_offers_for_bucket,
     is_portal_connection_usable,
     mark_interrupted_jobs,
+    record_price_watch_failure,
     run_monitoring_cycle,
+    run_scheduler_tick,
     start_async_monitoring_job,
     sync_ndc_orders_for_conn,
-    sync_portal_pnrs_for_conn,
+    sync_portal_report_for_conn,
     wait_and_capture_otp,
 )
 
@@ -139,6 +162,14 @@ class SearchRequest(BaseModel):
     travel_date: date
     cabin: Literal["Economy", "Premium Economy", "Business", "First"] = "Economy"
     corporate_code: str | None = Field(default=None, max_length=60)
+    flight_number: str | None = Field(default=None, min_length=2, max_length=24)
+    pax_count: int = Field(default=1, ge=1, le=9)
+
+
+class TransactionReportImportRequest(BaseModel):
+    """Raw text of an IndiGo Agent Portal Transaction Report CSV (My Report -> Download)."""
+
+    csv_text: str = Field(..., min_length=20, max_length=20_000_000)
 
 
 class PnrWatchCreateRequest(BaseModel):
@@ -149,6 +180,7 @@ class PnrWatchCreateRequest(BaseModel):
     destination: str = Field(..., min_length=3, max_length=3)
     travel_date: date
     flight_number: str = Field(..., min_length=2, max_length=24)
+    pax_count: int = Field(default=1, ge=1, le=9)
     cabin: str = "Economy"
     corporate_code: str | None = None
     is_corporate: bool = False
@@ -163,6 +195,81 @@ class PnrWatchCreateRequest(BaseModel):
 
 class PnrWatchStatusRequest(BaseModel):
     status: Literal["active", "paused"]
+
+
+class TenantConfigPatchRequest(BaseModel):
+    price_watch_enabled: bool | None = None
+    subscription_status: Literal["active", "past_due", "unpaid", "trial"] | None = None
+    default_min_savings_amount: int | None = Field(default=None, ge=0)
+    default_min_savings_pct: float | None = Field(default=None, ge=0.0, le=50.0)
+
+
+class SaaSPriceWatchCreateRequest(BaseModel):
+    booking_ref: str | None = Field(default=None, max_length=64)
+    service_type: Literal["flight", "hotel"] = "flight"
+    supplier_code: str = Field(default="indigo_6e", min_length=2, max_length=40)
+    pnr: str = Field(..., min_length=4, max_length=24)
+    passenger_last_name: str = ""
+    flight_number: str = Field(default="", max_length=24)
+    origin: str = Field(..., min_length=3, max_length=8)
+    destination: str = Field(..., min_length=3, max_length=8)
+    depart_at: datetime
+    arrive_at: datetime | None = None
+    cabin_class: str = "Economy"
+    corporate_code: str | None = None
+    is_corporate: bool = False
+    pax_count: int = Field(default=1, ge=1, le=9)
+    booked_amount: int = Field(..., gt=0)
+    currency: str = Field(default="INR", min_length=3, max_length=8)
+
+
+class SaaSPriceWatchStatusRequest(BaseModel):
+    action: Literal["active", "paused", "resolve"]
+
+
+def _serialize_tenant(t: AgencyTenant) -> dict:
+    return {
+        "id": t.id,
+        "slug": t.slug,
+        "name": t.name,
+        "price_watch_enabled": t.price_watch_enabled,
+        "subscription_status": t.subscription_status,
+        "default_min_savings_amount": t.default_min_savings_amount,
+        "default_min_savings_pct": t.default_min_savings_pct,
+    }
+
+
+def _serialize_price_watch(pw: PriceWatch) -> dict:
+    return {
+        "id": pw.id,
+        "tenant_id": pw.tenant_id,
+        "booking_id": pw.booking_id,
+        "booking_ref": pw.booking_ref,
+        "service_type": pw.service_type,
+        "supplier_code": pw.supplier_code,
+        "pnr": pw.pnr,
+        "passenger_last_name": pw.passenger_last_name,
+        "flight_number": pw.flight_number,
+        "origin": pw.origin,
+        "destination": pw.destination,
+        "depart_at": pw.depart_at.isoformat(),
+        "arrive_at": pw.arrive_at.isoformat() if pw.arrive_at else None,
+        "cabin_class": pw.cabin_class,
+        "corporate_code": pw.corporate_code,
+        "is_corporate": pw.is_corporate,
+        "pax_count": pw.pax_count,
+        "booked_amount": pw.booked_amount,
+        "currency": pw.currency,
+        "status": pw.status,
+        "current_amount": pw.current_amount,
+        "price_delta": pw.price_delta,
+        "last_checked_at": pw.last_checked_at.isoformat() if pw.last_checked_at else None,
+        "next_check_at": pw.next_check_at.isoformat() if pw.next_check_at else None,
+        "consecutive_failures": pw.consecutive_failures,
+        "failure_code": pw.failure_code,
+        "failure_reason": pw.failure_reason,
+        "created_at": pw.created_at.isoformat(),
+    }
 
 
 class AsyncCheckRequest(BaseModel):
@@ -590,6 +697,43 @@ def verify_indigo_otp_manually(
     return _serialize_connection(conn)
 
 
+@app.get("/api/v1/connectors/indigo/guard-status")
+def get_indigo_guard_status() -> dict:
+    """Return live server-side IndiGo session isolation, rate-limiter, and circuit-breaker state."""
+    return indigo_guard.snapshot()
+
+
+@app.post("/api/v1/connectors/indigo/reset-cooldown")
+def reset_indigo_cooldown() -> dict:
+    """Clear the server-side IndiGo anti-block circuit breaker cooldown manually."""
+    indigo_guard.circuit_breaker.reset_manual()
+    indigo_guard.set_status("idle", "Cooldown manually cleared by operator.")
+    return indigo_guard.snapshot()
+
+
+class ManageBookingInspectRequest(BaseModel):
+    pnr: str = Field(..., min_length=4, max_length=12)
+    last_name: str = Field(..., min_length=1, max_length=100)
+    account_role: Literal["main_pnr", "search_pricing"] = "main_pnr"
+
+
+@app.post("/api/v1/connectors/indigo/manage-booking")
+def inspect_indigo_manage_booking(payload: ManageBookingInspectRequest) -> dict:
+    """Open IndiGo Edit-Booking via server Playwright relay under LIVE_USER priority."""
+    connector = CONNECTORS["indigo"]
+    assert isinstance(connector, IndigoConnector)
+    try:
+        with indigo_guard.priority_scope(RequestPriority.LIVE_USER):
+            result = connector.inspect_manage_booking(
+                pnr=payload.pnr,
+                last_name=payload.last_name,
+                account_role=payload.account_role,
+            )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"result": result, "guard": indigo_guard.snapshot()}
+
+
 @app.delete("/api/v1/connectors/{connection_id}")
 def delete_connector(connection_id: str, db: DbSession) -> dict[str, str]:
     conn = db.get(VendorConnection, connection_id)
@@ -666,12 +810,26 @@ def sync_pnrs_from_main_account(db: DbSession) -> dict:
         )
 
     try:
-        fetched, added = sync_portal_pnrs_for_conn(db, main_conn)
+        return sync_portal_report_for_conn(db, main_conn)
     except PortalOtpRequiredError as exc:
         return _otp_required_response(exc)
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return {"fetched": fetched, "newly_enrolled": added}
+
+
+@app.post("/api/v1/connectors/indigo/import-transaction-report")
+def import_transaction_report(payload: TransactionReportImportRequest, db: DbSession) -> dict:
+    """Manual path: enrol PNRs from a Transaction Report CSV downloaded by agency staff.
+
+    Needs no IndiGo session at all, so it carries no risk to the main booking account.
+    """
+    summary = analyze_transaction_report_csv(payload.csv_text)
+    if not summary.is_transaction_report:
+        raise HTTPException(
+            status_code=422,
+            detail="This file is not an IndiGo Transaction Report (no RecordLocator column).",
+        )
+    return apply_transaction_report(db, summary)
 
 
 # ==================== SEARCH, PRICE WATCH & MONITORING ====================
@@ -679,20 +837,22 @@ def sync_pnrs_from_main_account(db: DbSession) -> dict:
 
 @app.post("/api/v1/search/flights")
 def search_flights(payload: SearchRequest, db: DbSession) -> dict:
-    """Live fare lookup via IndiGo NDC API first, falling back to Portal search_pricing."""
-    _ensure_any_fare_source_connected(db)
+    """Search IndiGo fares publicly, using configured NDC credentials when available."""
     all_offers: list[FlightOffer] = []
     vendor_statuses: list[dict] = []
 
     try:
-        offers = fetch_live_offers_for_bucket(
-            db,
-            origin=payload.origin.upper(),
-            destination=payload.destination.upper(),
-            travel_date=payload.travel_date,
-            cabin=payload.cabin,
-            corporate_code=payload.corporate_code,
-        )
+        with indigo_guard.priority_scope(RequestPriority.LIVE_USER):
+            offers = fetch_live_offers_for_bucket(
+                db,
+                origin=payload.origin.upper(),
+                destination=payload.destination.upper(),
+                travel_date=payload.travel_date,
+                cabin=payload.cabin,
+                corporate_code=payload.corporate_code,
+                flight_number=payload.flight_number,
+                passenger_count=payload.pax_count,
+            )
         all_offers.extend(offers)
         vendor_name = offers[0].vendor_name if offers else "IndiGo"
         vendor_code = offers[0].vendor_code if offers else "indigo_ndc"
@@ -765,6 +925,7 @@ def create_pnr_watch(payload: PnrWatchCreateRequest, db: DbSession) -> dict:
         destination=payload.destination.upper(),
         travel_date=payload.travel_date,
         flight_number=payload.flight_number.strip().upper(),
+        pax_count=payload.pax_count,
         cabin=payload.cabin,
         corporate_code=payload.corporate_code.strip().upper() if payload.corporate_code else None,
         is_corporate=payload.is_corporate or bool(payload.corporate_code),
@@ -776,7 +937,24 @@ def create_pnr_watch(payload: PnrWatchCreateRequest, db: DbSession) -> dict:
         interval_minutes=payload.interval_minutes,
         notify_target=payload.notify_target,
     )
+    tenant = ensure_default_tenant(db)
     db.add(watch)
+    ensure_price_watch_for_pnr_record(
+        db,
+        tenant=tenant,
+        pnr=watch.pnr,
+        passenger_last_name=watch.passenger_last_name,
+        supplier_code=watch.vendor_code,
+        origin=watch.origin,
+        destination=watch.destination,
+        travel_date=watch.travel_date,
+        flight_number=watch.flight_number,
+        cabin=watch.cabin,
+        paid_fare=watch.paid_fare,
+        pax_count=watch.pax_count,
+        corporate_code=watch.corporate_code,
+        is_corporate=watch.is_corporate,
+    )
     db.commit()
     db.refresh(watch)
     return {"id": watch.id, "pnr": watch.pnr, "status": watch.status}
@@ -836,17 +1014,19 @@ def check_single_pnr(watch_id: str, db: DbSession) -> dict:
         raise HTTPException(status_code=404, detail="PNR watch not found")
     if watch.status != "active":
         raise HTTPException(status_code=409, detail="PNR watch is paused")
-    _ensure_any_fare_source_connected(db)
     now = utc_now()
     try:
-        offers = fetch_live_offers_for_bucket(
-            db,
-            origin=watch.origin,
-            destination=watch.destination,
-            travel_date=watch.travel_date,
-            cabin=watch.cabin,
-            corporate_code=watch.corporate_code,
-        )
+        with indigo_guard.priority_scope(RequestPriority.LIVE_USER):
+            offers = fetch_live_offers_for_bucket(
+                db,
+                origin=watch.origin,
+                destination=watch.destination,
+                travel_date=watch.travel_date,
+                cabin=watch.cabin,
+                corporate_code=watch.corporate_code,
+                flight_number=watch.flight_number,
+                passenger_count=watch.pax_count,
+            )
     except PortalOtpRequiredError as exc:
         return _otp_required_response(exc)
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
@@ -880,8 +1060,9 @@ def start_price_watch_async(
     payload: AsyncCheckRequest | None = None,
 ) -> dict:
     """Start (or resume) a non-blocking background price check job with live progress."""
-    _ensure_any_fare_source_connected(db)
     opts = payload or AsyncCheckRequest()
+    if opts.include_sync:
+        _ensure_any_fare_source_connected(db)
     job = start_async_monitoring_job(
         db,
         enforce_due=opts.enforce_due,
@@ -942,3 +1123,230 @@ def list_alerts(db: DbSession) -> list[dict]:
         }
         for row, pax_name, t_date in rows
     ]
+
+
+# ==================== SAAS PRICE WATCH (`/bookings/price-watch`) ====================
+
+
+@app.get("/api/v1/tenants/current")
+def get_current_tenant(db: DbSession) -> dict:
+    return _serialize_tenant(ensure_default_tenant(db))
+
+
+@app.patch("/api/v1/tenants/current")
+def patch_current_tenant(payload: TenantConfigPatchRequest, db: DbSession) -> dict:
+    tenant = ensure_default_tenant(db)
+    if payload.price_watch_enabled is not None:
+        tenant.price_watch_enabled = payload.price_watch_enabled
+    if payload.subscription_status is not None:
+        tenant.subscription_status = payload.subscription_status
+    if payload.default_min_savings_amount is not None:
+        tenant.default_min_savings_amount = payload.default_min_savings_amount
+    if payload.default_min_savings_pct is not None:
+        tenant.default_min_savings_pct = payload.default_min_savings_pct
+    db.commit()
+    db.refresh(tenant)
+    return _serialize_tenant(tenant)
+
+
+@app.get("/api/v1/price-watches")
+def list_saas_price_watches(
+    db: DbSession,
+    status: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+) -> dict:
+    """List tenant PriceWatch items, KPIs, and feature-gate/plan metadata."""
+    tenant = ensure_default_tenant(db)
+    all_rows = deduplicate_price_watch_rows(
+        db.scalars(
+            select(PriceWatch)
+            .where(PriceWatch.tenant_id == tenant.id)
+            .order_by(desc(PriceWatch.created_at))
+        ).all()
+    )
+    closed_count = sum(1 for r in all_rows if r.status in CLOSED_WATCH_STATUSES)
+    if status not in CLOSED_WATCH_STATUSES:
+        # Cancelled / changed / flown legs only show when asked for explicitly.
+        all_rows = [r for r in all_rows if r.status not in CLOSED_WATCH_STATUSES]
+
+    active_count = sum(1 for r in all_rows if r.status in ("active", "price_dropped"))
+    dropped_count = sum(1 for r in all_rows if r.status == "price_dropped")
+    failing_count = sum(1 for r in all_rows if r.status == "failing")
+    paused_count = sum(1 for r in all_rows if r.status == "paused")
+    total_savings_minor = sum(
+        r.price_delta for r in all_rows if r.price_delta is not None and r.price_delta > 0
+    )
+
+    filtered = all_rows
+    if status and status != "all":
+        filtered = [r for r in filtered if r.status == status]
+    if q and q.strip():
+        needle = q.strip().upper()
+        filtered = [
+            r
+            for r in filtered
+            if needle in r.pnr.upper()
+            or needle in r.booking_ref.upper()
+            or needle in r.origin.upper()
+            or needle in r.destination.upper()
+            or needle in r.flight_number.upper()
+            or needle in r.passenger_last_name.upper()
+        ]
+
+    return {
+        "tenant": _serialize_tenant(tenant),
+        "kpis": {
+            "total_count": len(all_rows),
+            "active_count": active_count,
+            "price_dropped_count": dropped_count,
+            "failing_count": failing_count,
+            "paused_count": paused_count,
+            "closed_count": closed_count,
+            "total_potential_savings_minor": total_savings_minor,
+        },
+        "items": [_serialize_price_watch(r) for r in filtered],
+    }
+
+
+@app.post("/api/v1/price-watches", status_code=201)
+def create_saas_price_watch(payload: SaaSPriceWatchCreateRequest, db: DbSession) -> dict:
+    """Create a linked Booking + PriceWatch gated behind tenant price_watch feature flag."""
+    tenant = ensure_default_tenant(db)
+    if not tenant.price_watch_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="Price Watch feature is not enabled for this agency plan.",
+        )
+
+    pw = ensure_price_watch_for_pnr_record(
+        db,
+        tenant=tenant,
+        pnr=payload.pnr,
+        passenger_last_name=payload.passenger_last_name,
+        supplier_code=payload.supplier_code,
+        origin=payload.origin,
+        destination=payload.destination,
+        travel_date=payload.depart_at.date(),
+        flight_number=payload.flight_number,
+        cabin=payload.cabin_class,
+        paid_fare=payload.booked_amount / 100.0,
+        corporate_code=payload.corporate_code,
+        is_corporate=payload.is_corporate,
+        pax_count=payload.pax_count,
+        booking_ref=payload.booking_ref,
+        service_type=payload.service_type,
+        currency=payload.currency,
+    )
+    pw.depart_at = payload.depart_at
+    if payload.arrive_at is not None:
+        pw.arrive_at = payload.arrive_at
+    db.commit()
+    db.refresh(pw)
+    return _serialize_price_watch(pw)
+
+
+@app.post("/api/v1/price-watches/{watch_id}/recheck", response_model=None)
+def recheck_saas_price_watch(watch_id: str, db: DbSession) -> dict | JSONResponse:
+    """Trigger high-priority LIVE_USER single-booking fare lookup & snapshot."""
+    tenant = ensure_default_tenant(db)
+    if not tenant.price_watch_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="Price Watch feature is disabled for this tenant.",
+        )
+
+    watch = db.get(PriceWatch, watch_id)
+    if watch is None:
+        raise HTTPException(status_code=404, detail="Price watch not found")
+    now = utc_now()
+    guard = get_supplier_guard(watch.supplier_code)
+    try:
+        with guard.priority_scope(RequestPriority.LIVE_USER):
+            offers = fetch_live_offers_for_bucket(
+                db,
+                origin=watch.origin,
+                destination=watch.destination,
+                travel_date=watch.depart_at.date(),
+                cabin=watch.cabin_class,
+                corporate_code=watch.corporate_code,
+                flight_number=watch.flight_number,
+                passenger_count=watch.pax_count,
+            )
+    except PortalOtpRequiredError as exc:
+        record_price_watch_failure(
+            db, watch, failure_code="OTP_REQUIRED", failure_reason=str(exc), now=now
+        )
+        return _otp_required_response(exc)
+    except CircuitOpenError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        code, reason = classify_watch_failure(str(exc))
+        record_price_watch_failure(db, watch, failure_code=code, failure_reason=reason, now=now)
+        return {"watch": _serialize_price_watch(watch), "error": reason}
+
+    res = evaluate_price_watch_against_offers(db, watch, offers, now=now, tenant=tenant)
+    db.refresh(watch)
+    return {"watch": _serialize_price_watch(watch), "evaluation": res}
+
+
+@app.patch("/api/v1/price-watches/{watch_id}/status")
+def update_saas_price_watch_status(
+    watch_id: str, payload: SaaSPriceWatchStatusRequest, db: DbSession
+) -> dict:
+    watch = db.get(PriceWatch, watch_id)
+    if watch is None:
+        raise HTTPException(status_code=404, detail="Price watch not found")
+    if payload.action == "resolve":
+        watch.status = "active"
+        watch.consecutive_failures = 0
+        watch.failure_code = None
+        watch.failure_reason = None
+        watch.next_check_at = utc_now()
+    else:
+        watch.status = payload.action
+    db.commit()
+    db.refresh(watch)
+    return _serialize_price_watch(watch)
+
+
+@app.get("/api/v1/price-watches/{watch_id}/snapshots")
+def list_price_watch_snapshots(watch_id: str, db: DbSession) -> list[dict]:
+    watch = db.get(PriceWatch, watch_id)
+    if watch is None:
+        raise HTTPException(status_code=404, detail="Price watch not found")
+    rows = db.scalars(
+        select(PriceWatchSnapshot)
+        .where(PriceWatchSnapshot.watch_id == watch_id)
+        .order_by(desc(PriceWatchSnapshot.checked_at))
+        .limit(100)
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "watch_id": r.watch_id,
+            "checked_amount": r.checked_amount,
+            "currency": r.currency,
+            "raw_fare_meta": r.raw_fare_meta,
+            "checked_at": r.checked_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@app.delete("/api/v1/price-watches/{watch_id}")
+def delete_saas_price_watch(watch_id: str, db: DbSession) -> dict[str, str]:
+    watch = db.get(PriceWatch, watch_id)
+    if watch is None:
+        raise HTTPException(status_code=404, detail="Price watch not found")
+    db.delete(watch)
+    db.commit()
+    return {"status": "deleted"}
+
+
+@app.post("/api/v1/price-watches/scheduler/tick")
+def trigger_price_watch_scheduler_tick(
+    db: DbSession,
+    enforce_due: bool = Query(default=True),
+) -> dict:
+    """Trigger deduplicated Price Watch scheduler tick cleanly."""
+    return run_scheduler_tick(db, enforce_due=enforce_due, trigger="manual_tick")

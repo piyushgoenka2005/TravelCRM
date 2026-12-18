@@ -1,45 +1,57 @@
-import { useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Activity,
+  AlertTriangle,
   Check,
   Clock,
   Copy,
-  History,
+  FileUp,
   KeyRound,
   Plane,
   RefreshCw,
   Search,
   ShieldCheck,
+  TrendingDown,
   X,
 } from "lucide-react";
 import {
   AlertItem,
   cancelJobRun,
-  checkSinglePnr,
   ConnectorPublic,
-  deletePnrWatch,
-  FareHistoryItem,
+  deleteSaaSPriceWatch,
+  formatMinorCurrency,
+  getIndiGoGuardStatus,
   getJobStatus,
-  getPnrFareHistory,
+  IndiGoGuardSnapshot,
   JobRunItem,
   listAlerts,
   listConnectors,
   listJobRuns,
   listNdcConnections,
-  listPnrWatches,
+  listPriceWatchSnapshots,
+  listSaaSPriceWatches,
   NdcConnectionPublic,
   OtpChallenge,
   OtpRequiredError,
-  PnrWatchItem,
+  PriceWatchKpis,
+  PriceWatchSnapshotItem,
+  recheckSaaSPriceWatch,
+  runPriceWatchSchedulerTick,
+  SaaSPriceWatchItem,
+  describePnrReportSync,
+  importTransactionReport,
   startAsyncPriceCheck,
   syncMainAccountPnrs,
   syncNdcPnrs,
-  updatePnrWatchStatus,
+  TenantConfig,
+  updateSaaSPriceWatchStatus,
 } from "../lib/api";
 import { OtpPromptModal } from "../components/OtpPromptModal";
+import { PriceWatchCard } from "../components/PriceWatchCard";
+import { PriceWatchUnpaidBanner } from "../components/PriceWatchUnpaidBanner";
 
-type WatchFilter = "all" | "drops" | "active" | "paused";
+type WatchTab = "all" | "price_dropped" | "failing" | "paused";
 
 const PAGE_SIZE = 50;
 
@@ -60,41 +72,84 @@ function formatIstDateTime(iso?: string | null): string {
   }
 }
 
+function parseTabParam(raw: string | null): WatchTab {
+  if (raw === "price_dropped" || raw === "failing" || raw === "paused") return raw;
+  return "all";
+}
+
 export function PriceWatchPage() {
   const navigate = useNavigate();
-  const [watches, setWatches] = useState<PnrWatchItem[]>([]);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = parseTabParam(searchParams.get("status"));
+
+  const [watches, setWatches] = useState<SaaSPriceWatchItem[]>([]);
+  const [kpis, setKpis] = useState<PriceWatchKpis>({
+    total_count: 0,
+    active_count: 0,
+    price_dropped_count: 0,
+    failing_count: 0,
+    paused_count: 0,
+    total_potential_savings_minor: 0,
+  });
+  const [tenant, setTenant] = useState<TenantConfig | null>(null);
+  const [guardSnap, setGuardSnap] = useState<IndiGoGuardSnapshot | null>(null);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [ndcConnections, setNdcConnections] = useState<NdcConnectionPublic[]>([]);
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
   const [jobs, setJobs] = useState<JobRunItem[]>([]);
+
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<WatchFilter>("all");
+  const [activeTab, setActiveTab] = useState<WatchTab>(initialTab);
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [copiedPnr, setCopiedPnr] = useState<string | null>(null);
-  const [historyTarget, setHistoryTarget] = useState<PnrWatchItem | null>(null);
-  const [historyItems, setHistoryItems] = useState<FareHistoryItem[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(false);
+
+  const [snapshotTarget, setSnapshotTarget] = useState<SaaSPriceWatchItem | null>(null);
+  const [snapshotItems, setSnapshotItems] = useState<PriceWatchSnapshotItem[]>([]);
+  const [snapshotLoading, setSnapshotLoading] = useState(false);
+
   const [busy, setBusy] = useState(false);
+  const [cardBusyId, setCardBusyId] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<JobRunItem | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const reportInputRef = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
   const [pendingRetry, setPendingRetry] = useState<(() => Promise<void>) | null>(null);
 
+  useEffect(() => {
+    setActiveTab(parseTabParam(searchParams.get("status")));
+  }, [searchParams]);
+
+  function selectTab(nextTab: WatchTab) {
+    setActiveTab(nextTab);
+    setVisibleCount(PAGE_SIZE);
+    const nextParams = new URLSearchParams(searchParams);
+    if (nextTab === "all") {
+      nextParams.delete("status");
+    } else {
+      nextParams.set("status", nextTab);
+    }
+    setSearchParams(nextParams, { replace: true });
+  }
+
   async function refresh() {
     try {
-      const [w, a, ndc, c, j] = await Promise.all([
-        listPnrWatches(),
+      const [pwResp, a, ndc, c, j, guard] = await Promise.all([
+        listSaaSPriceWatches(),
         listAlerts(),
         listNdcConnections(),
         listConnectors(),
         listJobRuns(),
+        getIndiGoGuardStatus(),
       ]);
-      setWatches(w);
+      setWatches(pwResp.items);
+      setKpis(pwResp.kpis);
+      setTenant(pwResp.tenant);
       setAlerts(a);
       setNdcConnections(ndc);
       setConnectors(c);
       setJobs(j);
+      setGuardSnap(guard);
       if (j[0]?.status === "running") {
         setActiveJob(j[0]);
       }
@@ -113,13 +168,15 @@ export function PriceWatchPage() {
 
     const timer = window.setInterval(async () => {
       try {
-        const [job, w, a] = await Promise.all([
+        const [job, pwResp, a] = await Promise.all([
           getJobStatus(activeJob.id),
-          listPnrWatches(),
+          listSaaSPriceWatches(),
           listAlerts(),
         ]);
         if (cancelled) return;
-        setWatches(w);
+        setWatches(pwResp.items);
+        setKpis(pwResp.kpis);
+        setTenant(pwResp.tenant);
         setAlerts(a);
 
         if (job.status === "running") {
@@ -170,6 +227,10 @@ export function PriceWatchPage() {
   const portalBookingConnected = connectors.some(
     (c) => c.account_role === "main_pnr" && (c.status === "connected" || c.imap_auto_otp)
   );
+  const portalSearchConnected = connectors.some(
+    (c) => c.account_role === "search_pricing" && (c.status === "connected" || c.imap_auto_otp)
+  );
+  const hasAnyFareSource = ndcConnected || portalBookingConnected || portalSearchConnected;
   const latestJob = jobs[0];
 
   async function handleSyncPnrs() {
@@ -184,9 +245,7 @@ export function PriceWatchPage() {
         );
       } else {
         const res = await syncMainAccountPnrs();
-        setStatusMessage(
-          `Synced ${res.fetched} PNR(s) via Agent Portal fallback (${res.newly_enrolled} new).`
-        );
+        setStatusMessage(describePnrReportSync(res, "Main account sync"));
       }
       await refresh();
     } catch (err) {
@@ -196,6 +255,24 @@ export function PriceWatchPage() {
         return;
       }
       setError(err instanceof Error ? err.message : "PNR sync failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleImportReport(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setBusy(true);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const res = await importTransactionReport(await file.text());
+      setStatusMessage(describePnrReportSync(res, `Imported ${file.name}`));
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Transaction Report import failed");
     } finally {
       setBusy(false);
     }
@@ -224,8 +301,23 @@ export function PriceWatchPage() {
     }
   }
 
-  async function handleRunDue() {
-    await startAsyncRun(null);
+  async function handleSchedulerTick() {
+    setBusy(true);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const res = await runPriceWatchSchedulerTick(false);
+      setStatusMessage(
+        `Deduplicated tick: ${res.due_watches} watch(es) collapsed into ${res.deduplicated_lookups} route/date lookup(s) (${res.succeeded} ok, ${res.failed} failed${
+          res.deferred_by_breaker > 0 ? `, ${res.deferred_by_breaker} deferred by cooldown` : ""
+        }).`
+      );
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Scheduler tick failed");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleCancelActiveJob() {
@@ -238,35 +330,84 @@ export function PriceWatchPage() {
     }
   }
 
-  async function handleCheckSingle(watchId: string) {
+  async function handleRecheckCard(watchId: string) {
+    setCardBusyId(watchId);
     setError(null);
     setStatusMessage(null);
     try {
-      const res = await checkSinglePnr(watchId);
-      if (res.status === "error" && typeof res.error === "string") {
+      const res = await recheckSaaSPriceWatch(watchId);
+      if (res.error) {
         setError(res.error);
+      } else {
+        setStatusMessage(`Updated live fare for PNR ${res.watch.pnr}.`);
       }
       await refresh();
     } catch (err) {
       if (err instanceof OtpRequiredError) {
         setOtpChallenge(err.challenge);
-        setPendingRetry(() => () => handleCheckSingle(watchId));
+        setPendingRetry(() => () => handleRecheckCard(watchId));
         return;
       }
-      setError(err instanceof Error ? err.message : "Check failed");
+      setError(err instanceof Error ? err.message : "Re-check failed");
+    } finally {
+      setCardBusyId(null);
     }
   }
 
-  async function handleOpenHistory(watch: PnrWatchItem) {
-    setHistoryTarget(watch);
-    setHistoryItems([]);
-    setHistoryLoading(true);
+  async function handleTogglePause(watch: SaaSPriceWatchItem) {
+    setCardBusyId(watch.id);
+    setError(null);
     try {
-      setHistoryItems(await getPnrFareHistory(watch.id));
+      await updateSaaSPriceWatchStatus(watch.id, watch.status === "paused" ? "active" : "paused");
+      await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load fare history");
+      setError(err instanceof Error ? err.message : "Status update failed");
     } finally {
-      setHistoryLoading(false);
+      setCardBusyId(null);
+    }
+  }
+
+  async function handleResolveFailure(watch: SaaSPriceWatchItem) {
+    if (watch.failure_code === "OTP_REQUIRED" || watch.failure_code === "CREDENTIALS_EXPIRED") {
+      navigate("/connectors");
+      return;
+    }
+    setCardBusyId(watch.id);
+    setError(null);
+    try {
+      await updateSaaSPriceWatchStatus(watch.id, "resolve");
+      setStatusMessage(`Reset failure status on ${watch.pnr} and re-queued for next check.`);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to resolve status");
+    } finally {
+      setCardBusyId(null);
+    }
+  }
+
+  async function handleDeleteWatch(watchId: string) {
+    setCardBusyId(watchId);
+    setError(null);
+    try {
+      await deleteSaaSPriceWatch(watchId);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Delete failed");
+    } finally {
+      setCardBusyId(null);
+    }
+  }
+
+  async function handleOpenSnapshots(watch: SaaSPriceWatchItem) {
+    setSnapshotTarget(watch);
+    setSnapshotItems([]);
+    setSnapshotLoading(true);
+    try {
+      setSnapshotItems(await listPriceWatchSnapshots(watch.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load fare snapshots");
+    } finally {
+      setSnapshotLoading(false);
     }
   }
 
@@ -283,20 +424,11 @@ export function PriceWatchPage() {
   const filteredWatches = useMemo(() => {
     const q = query.trim().toUpperCase();
     return watches.filter((w) => {
-      if (filter === "active" && w.status !== "active") return false;
-      if (filter === "paused" && w.status !== "paused") return false;
-      if (
-        filter === "drops" &&
-        !(
-          w.last_observed_fare != null &&
-          w.paid_fare - w.last_observed_fare >= w.min_savings_alert
-        )
-      ) {
-        return false;
-      }
+      if (activeTab !== "all" && w.status !== activeTab) return false;
       if (!q) return true;
       return (
         w.pnr.toUpperCase().includes(q) ||
+        w.booking_ref.toUpperCase().includes(q) ||
         w.passenger_last_name.toUpperCase().includes(q) ||
         w.flight_number.toUpperCase().includes(q) ||
         w.origin.toUpperCase().includes(q) ||
@@ -304,7 +436,7 @@ export function PriceWatchPage() {
         (w.corporate_code ?? "").toUpperCase().includes(q)
       );
     });
-  }, [watches, query, filter]);
+  }, [watches, query, activeTab]);
 
   const visibleWatches = filteredWatches.slice(0, visibleCount);
 
@@ -324,9 +456,9 @@ export function PriceWatchPage() {
           <div className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200/80 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-700">
             <Activity className="h-3.5 w-3.5" />
             Price watch
-            {alerts.length > 0 && (
+            {kpis.price_dropped_count > 0 && (
               <span className="ml-0.5 rounded-full bg-amber-400 px-1.5 py-0.2 text-[10px] font-bold text-slate-900">
-                {alerts.length}
+                {kpis.price_dropped_count}
               </span>
             )}
           </div>
@@ -350,10 +482,36 @@ export function PriceWatchPage() {
             <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
             Sync PNRs
           </button>
+          <input
+            ref={reportInputRef}
+            type="file"
+            accept=".csv,text/csv"
+            className="hidden"
+            onChange={handleImportReport}
+          />
           <button
             type="button"
             disabled={busy || activeJob?.status === "running"}
-            onClick={handleRunDue}
+            onClick={() => reportInputRef.current?.click()}
+            title="Upload a Transaction Report CSV from Agent Portal -> My Report"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+          >
+            <FileUp className="h-3.5 w-3.5 text-[#5B4CE4]" />
+            Import Transaction Report
+          </button>
+          <button
+            type="button"
+            disabled={busy || activeJob?.status === "running"}
+            onClick={handleSchedulerTick}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+          >
+            <Clock className="h-3.5 w-3.5 text-[#5B4CE4]" />
+            Run Deduplicated Tick
+          </button>
+          <button
+            type="button"
+            disabled={busy || activeJob?.status === "running"}
+            onClick={() => startAsyncRun(null)}
             className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
           >
             <RefreshCw
@@ -364,44 +522,54 @@ export function PriceWatchPage() {
         </div>
       </div>
 
-      {/* Monitoring Overview Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200/90 bg-slate-50/70 px-5 py-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-            <ShieldCheck className="h-4 w-4 text-emerald-600" />
-            Automated IndiGo Price Monitoring (3× Daily IST)
+      {/* Conditional Agency Plan / Supplier Attention Banner */}
+      <PriceWatchUnpaidBanner
+        tenant={tenant}
+        hasFareSource={hasAnyFareSource}
+        guardSnap={guardSnap}
+      />
+
+      {/* Summary KPIs */}
+      <div className="grid gap-3 sm:grid-cols-3">
+        <div className="rounded-2xl border border-slate-200/90 bg-white p-4">
+          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+            <span>Active Watches</span>
+            <ShieldCheck className="h-4 w-4 text-[#5B4CE4]" />
           </div>
-          <p className="text-xs text-slate-500">
-            Active PNRs are checked automatically 3× daily at <strong>06:00, 14:00, and 22:00 IST</strong>{" "}
-            against comparable retail and corporate fares. Alerts fire once per lower fare tier.
-          </p>
+          <div className="mt-1.5 text-2xl font-bold text-slate-900">{kpis.active_count}</div>
+          <div className="mt-0.5 text-[11px] text-slate-400">
+            {kpis.total_count} total · {kpis.paused_count} paused
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <button
-            type="button"
-            onClick={() => navigate("/connectors")}
-            className={`rounded-full px-3 py-1 font-semibold ${
-              ndcConnected
-                ? "bg-emerald-50 text-emerald-700"
-                : "bg-amber-50 text-amber-700 hover:bg-amber-100"
-            }`}
-          >
-            IndiGo NDC API: {ndcConnected ? "Connected" : "Configure in Suppliers"}
-          </button>
-          {portalBookingConnected && (
-            <span className="rounded-full bg-slate-100 px-3 py-1 font-semibold text-slate-600">
-              Portal Fallback: Active
-            </span>
-          )}
-          {latestJob && (
-            <span className="rounded-full border border-slate-200 bg-white px-3 py-1 font-medium text-slate-600">
-              Last Run: {latestJob.status} ({latestJob.items_succeeded}/{latestJob.items_total})
-            </span>
-          )}
+        <div className="rounded-2xl border border-emerald-200/90 bg-emerald-50/40 p-4">
+          <div className="flex items-center justify-between text-xs font-semibold text-emerald-700">
+            <span>Total Potential Savings</span>
+            <TrendingDown className="h-4 w-4 text-emerald-600" />
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-emerald-700">
+            {formatMinorCurrency(kpis.total_potential_savings_minor, "INR")}
+          </div>
+          <div className="mt-0.5 text-[11px] text-emerald-600/80">
+            {kpis.price_dropped_count} booking{kpis.price_dropped_count === 1 ? "" : "s"} dropped
+          </div>
+        </div>
+
+        <div className="rounded-2xl border border-red-200/90 bg-red-50/30 p-4">
+          <div className="flex items-center justify-between text-xs font-semibold text-red-700">
+            <span>Failing</span>
+            <AlertTriangle className="h-4 w-4 text-red-600" />
+          </div>
+          <div className="mt-1.5 text-2xl font-bold text-red-700">{kpis.failing_count}</div>
+          <div className="mt-0.5 text-[11px] text-red-600/80">
+            {kpis.failing_count > 0
+              ? "Requires credential / OTP or PNR attention"
+              : "All suppliers healthy"}
+          </div>
         </div>
       </div>
 
+      {/* Live Job Progress */}
       {activeJob && activeJob.status === "running" && (
         <div className="space-y-2.5 rounded-2xl border border-indigo-200 bg-indigo-50/50 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -484,24 +652,19 @@ export function PriceWatchPage() {
       )}
 
       {/* Price Drop Alert Cards */}
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-base font-bold text-slate-900">
-            Price Drop Alerts ({alerts.length})
-          </h3>
-          <span className="text-xs text-slate-400">
-            Comparable fare drops detected vs. original booked fare
-          </span>
-        </div>
-
-        {alerts.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200/90 bg-slate-50/60 p-5 text-sm text-slate-500">
-            No price drops detected yet. Notifications appear here with full PNR, fare, and check
-            time details when a comparable fare drops below the original paid fare.
+      {alerts.length > 0 && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-bold text-slate-900">
+              Recent Price Drop Alerts ({alerts.length})
+            </h3>
+            <span className="text-xs text-slate-400">
+              Comparable fare drops vs. booked fare
+            </span>
           </div>
-        ) : (
+
           <div className="grid gap-3 md:grid-cols-2">
-            {alerts.map((a) => (
+            {alerts.slice(0, 6).map((a) => (
               <div
                 key={a.id}
                 className="rounded-2xl border border-emerald-200/90 bg-white p-4 shadow-2xs"
@@ -514,11 +677,6 @@ export function PriceWatchPage() {
                     <span className="text-sm font-bold text-slate-900">
                       IndiGo {a.flight_number} · {a.route.replace("-", " → ")}
                     </span>
-                    {a.is_corporate && (
-                      <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-[#5B4CE4]">
-                        Corporate{a.corporate_code ? `: ${a.corporate_code}` : ""}
-                      </span>
-                    )}
                   </div>
                   <button
                     type="button"
@@ -537,88 +695,43 @@ export function PriceWatchPage() {
                   </button>
                 </div>
 
-                <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-slate-600">
-                  {a.passenger_last_name && (
-                    <span>
-                      Passenger: <strong>{a.passenger_last_name}</strong>
-                    </span>
-                  )}
-                  {a.travel_date && (
-                    <span>
-                      Travel Date: <strong>{a.travel_date}</strong>
-                    </span>
-                  )}
-                </div>
-
-                <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
                   <span className="rounded-md bg-indigo-50 px-2 py-0.5 font-medium text-[#5B4CE4] line-through">
-                    Original ₹{a.old_fare.toLocaleString("en-IN")}
+                    Booked ₹{a.old_fare.toLocaleString("en-IN")}
                   </span>
                   <span className="text-slate-400">→</span>
                   <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-bold text-emerald-700">
                     Current ₹{a.new_fare.toLocaleString("en-IN")}
                   </span>
-                </div>
-
-                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-                  <span className="inline-flex items-center gap-1 font-medium text-slate-600">
-                    <Clock className="h-3 w-3 text-emerald-600" /> Checked{" "}
+                  <span className="ml-auto text-[11px] text-slate-400">
                     {formatIstDateTime(a.checked_at || a.sent_at)}
-                  </span>
-                  <span>
-                    Channel:{" "}
-                    {a.channel === "in_app"
-                      ? "Website"
-                      : a.channel === "email"
-                        ? "Email"
-                        : "Telegram"}
                   </span>
                 </div>
               </div>
             ))}
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
-      {/* Monitored PNRs Directory */}
-      <div className="space-y-3">
+      {/* Filter Tabs + PriceWatchCard Grid */}
+      <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-base font-bold text-slate-900">
-            Monitored PNRs ({watches.length})
-          </h3>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-              <input
-                value={query}
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  setVisibleCount(PAGE_SIZE);
-                }}
-                placeholder="Search PNR, surname, flight, corp..."
-                className="w-64 rounded-xl border border-slate-200 bg-white py-1.5 pr-3 pl-8 text-xs focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </div>
-
+          <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
-                ["all", "All"],
-                ["drops", "Price Drops"],
-                ["active", "Active"],
-                ["paused", "Paused"],
+                ["all", `All (${kpis.total_count})`],
+                ["price_dropped", `Price Dropped (${kpis.price_dropped_count})`],
+                ["failing", `Failing (${kpis.failing_count})`],
+                ["paused", `Paused (${kpis.paused_count})`],
               ] as const
-            ).map(([key, label]) => (
+            ).map(([tabKey, label]) => (
               <button
-                key={key}
+                key={tabKey}
                 type="button"
-                onClick={() => {
-                  setFilter(key);
-                  setVisibleCount(PAGE_SIZE);
-                }}
-                className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold ${
-                  filter === key
-                    ? "bg-[#5B4CE4] text-white"
+                onClick={() => selectTab(tabKey)}
+                className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                  activeTab === tabKey
+                    ? "bg-[#5B4CE4] text-white shadow-xs"
                     : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                 }`}
               >
@@ -626,158 +739,43 @@ export function PriceWatchPage() {
               </button>
             ))}
           </div>
+
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setVisibleCount(PAGE_SIZE);
+              }}
+              placeholder="Search PNR, booking ref, route..."
+              className="w-64 rounded-xl border border-slate-200 bg-white py-1.5 pr-3 pl-8 text-xs focus:border-[#5B4CE4] focus:outline-none"
+            />
+          </div>
         </div>
 
-        <div className="overflow-x-auto rounded-2xl border border-slate-200/90">
-          <table className="min-w-full divide-y divide-slate-200 text-sm">
-            <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wide text-slate-500">
-              <tr>
-                <th className="px-4 py-3">PNR &amp; Passenger</th>
-                <th className="px-4 py-3">Flight &amp; Route</th>
-                <th className="px-4 py-3">Original Fare</th>
-                <th className="px-4 py-3">Current Fare</th>
-                <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 bg-white">
-              {visibleWatches.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
-                    {watches.length === 0
-                      ? 'No synced PNRs yet. Connect IndiGo NDC API (or Portal fallback) in Suppliers and click "Sync PNRs".'
-                      : "No PNRs match your current filter."}
-                  </td>
-                </tr>
-              ) : (
-                visibleWatches.map((w) => {
-                  const hasDrop =
-                    w.last_observed_fare != null &&
-                    w.paid_fare - w.last_observed_fare >= w.min_savings_alert;
-                  return (
-                    <tr key={w.id} className="hover:bg-slate-50/60">
-                      <td className="px-4 py-3">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-bold text-slate-900">{w.pnr}</span>
-                          {w.is_corporate && (
-                            <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-[#5B4CE4]">
-                              {w.corporate_code || "Corp"}
-                            </span>
-                          )}
-                        </div>
-                        {w.passenger_last_name && (
-                          <div className="text-xs text-slate-500">{w.passenger_last_name}</div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-slate-600">
-                        <div className="font-medium text-slate-800">
-                          {w.flight_number} · {w.origin} → {w.destination}
-                        </div>
-                        <div className="text-xs text-slate-400">
-                          {w.travel_date}
-                          {w.fare_family ? ` · ${w.fare_family}` : ""}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3">₹{w.paid_fare.toLocaleString("en-IN")}</td>
-                      <td className="px-4 py-3">
-                        {w.last_observed_fare != null ? (
-                          <div>
-                            <span
-                              className={`font-semibold ${
-                                hasDrop ? "text-emerald-700" : "text-slate-700"
-                              }`}
-                            >
-                              ₹{w.last_observed_fare.toLocaleString("en-IN")}
-                            </span>
-                            {w.last_checked_at && (
-                              <div className="text-[11px] text-slate-400">
-                                {formatIstDateTime(w.last_checked_at)}
-                              </div>
-                            )}
-                          </div>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                            w.status === "active"
-                              ? "bg-emerald-50 text-emerald-700"
-                              : "bg-slate-100 text-slate-500"
-                          }`}
-                        >
-                          {w.status === "active" ? "Active" : "Paused"}
-                        </span>
-                        {w.last_error && (
-                          <div
-                            title={w.last_error}
-                            className="mt-1 max-w-[200px] truncate text-[11px] text-red-600"
-                          >
-                            {w.last_error}
-                          </div>
-                        )}
-                      </td>
-                      <td className="space-x-1.5 px-4 py-3 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenHistory(w)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                        >
-                          <History className="h-3 w-3" /> History
-                        </button>
-                        <button
-                          type="button"
-                          disabled={w.status !== "active"}
-                          onClick={() => void handleCheckSingle(w.id)}
-                          className="rounded-lg bg-[#5B4CE4] px-2.5 py-1 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-50"
-                        >
-                          Check Now
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setError(null);
-                            try {
-                              await updatePnrWatchStatus(
-                                w.id,
-                                w.status === "active" ? "paused" : "active"
-                              );
-                              await refresh();
-                            } catch (err) {
-                              setError(
-                                err instanceof Error ? err.message : "Status update failed"
-                              );
-                            }
-                          }}
-                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                        >
-                          {w.status === "active" ? "Pause" : "Resume"}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setError(null);
-                            setStatusMessage(null);
-                            try {
-                              await deletePnrWatch(w.id);
-                              await refresh();
-                            } catch (err) {
-                              setError(err instanceof Error ? err.message : "Delete failed");
-                            }
-                          }}
-                          className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-semibold text-red-600 hover:bg-red-50"
-                        >
-                          Remove
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+        {visibleWatches.length === 0 ? (
+          <div className="rounded-2xl border border-slate-200/90 bg-slate-50/50 p-8 text-center text-sm text-slate-500">
+            {watches.length === 0
+              ? 'No monitored bookings yet. Connect a supplier and click "Sync PNRs".'
+              : "No Price Watch cards match your current tab or search query."}
+          </div>
+        ) : (
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {visibleWatches.map((w) => (
+              <PriceWatchCard
+                key={w.id}
+                watch={w}
+                busy={cardBusyId === w.id}
+                onRecheck={handleRecheckCard}
+                onTogglePause={handleTogglePause}
+                onResolveFailure={handleResolveFailure}
+                onViewSnapshots={handleOpenSnapshots}
+                onDelete={handleDeleteWatch}
+              />
+            ))}
+          </div>
+        )}
 
         {filteredWatches.length > visibleCount && (
           <div className="flex justify-center">
@@ -792,69 +790,74 @@ export function PriceWatchPage() {
         )}
       </div>
 
-      {/* Fare History Modal */}
-      {historyTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/30 p-4">
-          <div className="w-full max-w-xl rounded-2xl bg-white p-5 shadow-2xl">
+      {/* Snapshots Audit Modal */}
+      {snapshotTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4">
+          <div className="w-full max-w-2xl rounded-2xl bg-white p-5 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
                 <h4 className="text-sm font-bold text-slate-900">
-                  Fare History · PNR {historyTarget.pnr} ({historyTarget.flight_number})
+                  Price Snapshots · {snapshotTarget.pnr} ({snapshotTarget.booking_ref})
                 </h4>
                 <p className="text-xs text-slate-500">
-                  {historyTarget.origin} → {historyTarget.destination} · {historyTarget.travel_date} ·
-                  Original ₹{historyTarget.paid_fare.toLocaleString("en-IN")}
+                  {snapshotTarget.origin} → {snapshotTarget.destination} · Booked{" "}
+                  {formatMinorCurrency(snapshotTarget.booked_amount, snapshotTarget.currency)}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setHistoryTarget(null)}
+                onClick={() => setSnapshotTarget(null)}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="mt-4 max-h-72 overflow-y-auto">
-              {historyLoading ? (
-                <p className="py-6 text-center text-xs text-slate-400">Loading fare history...</p>
-              ) : historyItems.length === 0 ? (
+            <div className="mt-4 max-h-80 overflow-y-auto">
+              {snapshotLoading ? (
+                <p className="py-6 text-center text-xs text-slate-400">Loading snapshots...</p>
+              ) : snapshotItems.length === 0 ? (
                 <p className="py-6 text-center text-xs text-slate-400">
-                  No fare checks recorded for this PNR yet.
+                  No snapshots captured yet. Click Re-check Now to record a live price snapshot.
                 </p>
               ) : (
                 <table className="min-w-full divide-y divide-slate-100 text-xs">
                   <thead className="bg-slate-50 text-left font-semibold text-slate-500">
                     <tr>
-                      <th className="px-3 py-2">Check Time</th>
-                      <th className="px-3 py-2">Fare Family</th>
-                      <th className="px-3 py-2">Observed Fare</th>
-                      <th className="px-3 py-2">Difference</th>
+                      <th className="px-3 py-2">Checked At</th>
+                      <th className="px-3 py-2">Amount</th>
+                      <th className="px-3 py-2">Delta vs Booked</th>
+                      <th className="px-3 py-2">Fare Metadata</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {historyItems.map((h) => (
-                      <tr key={h.id}>
-                        <td className="px-3 py-2 text-slate-600">
-                          {formatIstDateTime(h.checked_at)}
-                        </td>
-                        <td className="px-3 py-2 text-slate-600">
-                          {h.fare_family || (h.is_corporate ? "Corporate" : "Standard")}
-                        </td>
-                        <td className="px-3 py-2 font-semibold text-slate-900">
-                          ₹{h.observed_fare.toLocaleString("en-IN")}
-                        </td>
-                        <td
-                          className={`px-3 py-2 font-semibold ${
-                            h.price_difference > 0 ? "text-emerald-700" : "text-slate-500"
-                          }`}
-                        >
-                          {h.price_difference > 0
-                            ? `-₹${h.price_difference.toLocaleString("en-IN")}`
-                            : `₹${Math.abs(h.price_difference).toLocaleString("en-IN")}`}
-                        </td>
-                      </tr>
-                    ))}
+                    {snapshotItems.map((snap) => {
+                      const delta = snapshotTarget.booked_amount - snap.checked_amount;
+                      const meta = snap.raw_fare_meta ?? {};
+                      return (
+                        <tr key={snap.id}>
+                          <td className="px-3 py-2 text-slate-600">
+                            {formatIstDateTime(snap.checked_at)}
+                          </td>
+                          <td className="px-3 py-2 font-semibold text-slate-900">
+                            {formatMinorCurrency(snap.checked_amount, snap.currency)}
+                          </td>
+                          <td
+                            className={`px-3 py-2 font-semibold ${
+                              delta > 0 ? "text-emerald-700" : "text-slate-500"
+                            }`}
+                          >
+                            {delta > 0
+                              ? `-${formatMinorCurrency(delta, snap.currency)}`
+                              : `+${formatMinorCurrency(Math.abs(delta), snap.currency)}`}
+                          </td>
+                          <td className="px-3 py-2 text-slate-500">
+                            {String(meta.fare_family ?? "Standard")}
+                            {meta.vendor_name ? ` · ${String(meta.vendor_name)}` : ""}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}
@@ -862,8 +865,10 @@ export function PriceWatchPage() {
           </div>
         </div>
       )}
+
       <OtpPromptModal
         challenge={otpChallenge}
+        timeoutSeconds={guardSnap?.otp_timeout_seconds ?? 180}
         onClose={() => {
           setOtpChallenge(null);
           setPendingRetry(null);

@@ -7,6 +7,8 @@ from datetime import UTC, date, datetime
 from cryptography.fernet import Fernet
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import (
+    JSON,
+    BigInteger,
     Boolean,
     Date,
     DateTime,
@@ -16,8 +18,10 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    select,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
@@ -48,8 +52,10 @@ class Settings(BaseSettings):
     indigo_portal_url: str = "https://access.goindigo.in/?linkNav=partner-login_header"
     indigo_search_url: str = "https://www.goindigo.in/"
     indigo_headless: bool = False
-    indigo_background_window: bool = True
+    indigo_background_window: bool = False
     indigo_browser_channel: str = "chrome"
+    # How far back the main-account Transaction Report is requested (by booking date).
+    indigo_report_lookback_days: int = 180
 
     cors_origins: list[str] = ["http://localhost:5173"]
 
@@ -243,6 +249,114 @@ class AlertLog(Base):
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
+class AgencyTenant(Base):
+    """Tenant/agency configuration and feature gates for web-based Price Watch."""
+
+    __tablename__ = "tenants"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True, default=new_id)
+    slug: Mapped[str] = mapped_column(String(60), unique=True, index=True, default="default")
+    name: Mapped[str] = mapped_column(String(180), default="Default Travel Agency")
+    price_watch_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    subscription_status: Mapped[str] = mapped_column(String(24), default="active")
+    default_min_savings_amount: Mapped[int] = mapped_column(BigInteger, default=20000)
+    default_min_savings_pct: Mapped[float] = mapped_column(Float, default=2.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class Booking(Base):
+    """Canonical booking ledger linked to automated Price Watch monitors."""
+
+    __tablename__ = "bookings"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True, default=new_id)
+    tenant_id: Mapped[str] = mapped_column(
+        String(24), ForeignKey("tenants.id", ondelete="CASCADE"), index=True
+    )
+    booking_ref: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    service_type: Mapped[str] = mapped_column(String(20), default="flight")
+    supplier_code: Mapped[str] = mapped_column(String(40), default="indigo_6e", index=True)
+    pnr: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    passenger_last_name: Mapped[str] = mapped_column(String(100), default="")
+    flight_number: Mapped[str] = mapped_column(String(24), default="")
+    origin: Mapped[str] = mapped_column(String(8), default="")
+    destination: Mapped[str] = mapped_column(String(8), default="")
+    depart_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    arrive_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cabin_class: Mapped[str] = mapped_column(String(40), default="Economy")
+    corporate_code: Mapped[str | None] = mapped_column(String(60), index=True)
+    is_corporate: Mapped[bool] = mapped_column(Boolean, default=False)
+    pax_count: Mapped[int] = mapped_column(Integer, default=1)
+    booked_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="INR")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class PriceWatch(Base):
+    """Tenant-scoped booking price watch monitor with failure tracking & adaptive checks."""
+
+    __tablename__ = "price_watches"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True, default=new_id)
+    tenant_id: Mapped[str] = mapped_column(
+        String(24), ForeignKey("tenants.id", ondelete="CASCADE"), index=True
+    )
+    booking_id: Mapped[str] = mapped_column(
+        String(24), ForeignKey("bookings.id", ondelete="CASCADE"), index=True
+    )
+    booking_ref: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    service_type: Mapped[str] = mapped_column(String(20), default="flight")
+    supplier_code: Mapped[str] = mapped_column(String(40), default="indigo_6e", index=True)
+    pnr: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    passenger_last_name: Mapped[str] = mapped_column(String(100), default="")
+    flight_number: Mapped[str] = mapped_column(String(24), default="")
+    origin: Mapped[str] = mapped_column(String(8), nullable=False)
+    destination: Mapped[str] = mapped_column(String(8), nullable=False)
+    depart_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    arrive_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cabin_class: Mapped[str] = mapped_column(String(40), default="Economy")
+    corporate_code: Mapped[str | None] = mapped_column(String(60), index=True)
+    is_corporate: Mapped[bool] = mapped_column(Boolean, default=False)
+    pax_count: Mapped[int] = mapped_column(Integer, default=1)
+    booked_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="INR")
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    current_amount: Mapped[int | None] = mapped_column(BigInteger)
+    price_delta: Mapped[int | None] = mapped_column(BigInteger)
+    last_notified_amount: Mapped[int | None] = mapped_column(BigInteger)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_check_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, index=True
+    )
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    failure_code: Mapped[str | None] = mapped_column(String(60))
+    failure_reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class PriceWatchSnapshot(Base):
+    """Historical price snapshot rows with JSONB raw fare metadata for audit & charts."""
+
+    __tablename__ = "price_watch_snapshots"
+
+    id: Mapped[str] = mapped_column(String(24), primary_key=True, default=new_id)
+    watch_id: Mapped[str] = mapped_column(
+        String(24), ForeignKey("price_watches.id", ondelete="CASCADE"), index=True
+    )
+    checked_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="INR")
+    raw_fare_meta: Mapped[dict | None] = mapped_column(
+        JSON().with_variant(JSONB, "postgresql")
+    )
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True)
+
+
 class JobRun(Base):
     """Audit log for background PNR sync and 3x daily fare monitoring jobs."""
 
@@ -287,6 +401,8 @@ _SQLITE_MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     "vendor_connections": (
         ("encrypted_imap_app_password", "TEXT"),
     ),
+    "bookings": (("pax_count", "INTEGER DEFAULT 1"),),
+    "price_watches": (("pax_count", "INTEGER DEFAULT 1"),),
     "job_runs": (
         ("buckets_total", "INTEGER DEFAULT 0"),
         ("buckets_completed", "INTEGER DEFAULT 0"),
@@ -316,10 +432,31 @@ def _ensure_sqlite_upgrade_columns(bind_engine) -> None:
                     )
 
 
+def ensure_default_tenant(db: Session) -> AgencyTenant:
+    """Return the default workspace tenant, seeding it idempotently if absent."""
+    tenant = db.scalar(select(AgencyTenant).where(AgencyTenant.slug == "default"))
+    if tenant is None:
+        tenant = AgencyTenant(
+            id="default_agency",
+            slug="default",
+            name="Default Travel Agency",
+            price_watch_enabled=True,
+            subscription_status="active",
+            default_min_savings_amount=20000,
+            default_min_savings_pct=2.0,
+        )
+        db.add(tenant)
+        db.commit()
+        db.refresh(tenant)
+    return tenant
+
+
 def init_db() -> None:
     """Create tables if missing and apply safe SQLite additive column upgrades."""
     Base.metadata.create_all(bind=engine)
     _ensure_sqlite_upgrade_columns(engine)
+    with SessionLocal() as db:
+        ensure_default_tenant(db)
 
 
 def get_db() -> Generator[Session, None, None]:

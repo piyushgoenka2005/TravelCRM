@@ -56,7 +56,7 @@ export function MetaSearchPage() {
           </div>
           <button
             type="button"
-            onClick={() => navigate("/price-watch")}
+            onClick={() => navigate("/bookings/price-watch")}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
             <Activity className="h-3.5 w-3.5 text-emerald-600" />

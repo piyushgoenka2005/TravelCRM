@@ -11,6 +11,7 @@ export default function App() {
       <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/search" element={<MetaSearchPage />} />
+        <Route path="/bookings/price-watch" element={<PriceWatchPage />} />
         <Route path="/price-watch" element={<PriceWatchPage />} />
         <Route path="/connectors" element={<ConnectorsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />

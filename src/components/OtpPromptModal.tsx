@@ -1,21 +1,40 @@
-import { FormEvent, useState } from "react";
-import { KeyRound, RefreshCw, X } from "lucide-react";
+import { FormEvent, useEffect, useState } from "react";
+import { Clock, KeyRound, RefreshCw, X } from "lucide-react";
 import { OtpChallenge, retriggerIndigoOtp, verifyIndigoOtp } from "../lib/api";
 
 interface OtpPromptModalProps {
   challenge: OtpChallenge | null;
+  timeoutSeconds?: number;
   onClose: () => void;
   onVerified: () => Promise<void> | void;
 }
 
-export function OtpPromptModal({ challenge, onClose, onVerified }: OtpPromptModalProps) {
+export function OtpPromptModal({
+  challenge,
+  timeoutSeconds = 180,
+  onClose,
+  onVerified,
+}: OtpPromptModalProps) {
   const [otpCode, setOtpCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [resending, setResending] = useState(false);
+  const [remainingSeconds, setRemainingSeconds] = useState(timeoutSeconds);
   const [info, setInfo] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!challenge) return;
+    setRemainingSeconds(Math.max(120, Math.min(300, timeoutSeconds)));
+    const timer = window.setInterval(() => {
+      setRemainingSeconds((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [challenge, timeoutSeconds]);
+
   if (!challenge) return null;
+
+  const mins = Math.floor(remainingSeconds / 60);
+  const secs = remainingSeconds % 60;
 
   async function handleVerify(e: FormEvent) {
     e.preventDefault();
@@ -80,6 +99,12 @@ export function OtpPromptModal({ challenge, onClose, onVerified }: OtpPromptModa
                 Session expired for <strong>{challenge.login_id}</strong>. Enter the OTP sent to{" "}
                 <strong>{challenge.otp_email_id}</strong> to continue.
               </p>
+              <span className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                <Clock className="h-3 w-3" />
+                {remainingSeconds > 0
+                  ? `Expires in ${mins}:${String(secs).padStart(2, "0")}`
+                  : "OTP window expired — click Resend OTP"}
+              </span>
             </div>
           </div>
           <button
@@ -139,7 +164,7 @@ export function OtpPromptModal({ challenge, onClose, onVerified }: OtpPromptModa
               </button>
               <button
                 type="submit"
-                disabled={submitting || resending}
+                disabled={submitting || resending || remainingSeconds === 0}
                 className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
               >
                 {submitting ? "Verifying..." : "Verify & Continue"}

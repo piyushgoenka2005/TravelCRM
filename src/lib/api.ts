@@ -43,9 +43,11 @@ export interface FlightOffer {
   is_corporate: boolean;
   baggage: string | null;
   refundable: boolean | null;
+  base_fare: number | null;
+  taxes: number | null;
   total_fare: number;
   currency: string;
-  offer_ref: string;
+  offer_ref: string | null;
   comparison_status: "comparable" | "incomplete";
 }
 
@@ -278,10 +280,48 @@ export async function verifyIndigoOtp(payload: {
   return res.json();
 }
 
-export async function syncMainAccountPnrs(): Promise<{ fetched: number; newly_enrolled: number }> {
+export interface PnrReportSyncResult {
+  fetched: number;
+  newly_enrolled: number;
+  retired?: { cancelled: number; changed: number; flown: number };
+  report_rows?: number;
+  active_pnrs?: number;
+  cancelled_pnrs?: number;
+  flown_pnrs?: number;
+  unknown_fare_pnrs?: number;
+  legs_to_watch?: number;
+  date_range_applied?: boolean | null;
+  warnings?: string[];
+}
+
+export async function syncMainAccountPnrs(): Promise<PnrReportSyncResult> {
   const res = await fetch(`${API_BASE}/connectors/indigo/sync-pnrs`, { method: "POST" });
   if (!res.ok) throw new Error(await readErrorMessage(res, "PNR sync failed"));
   return res.json();
+}
+
+export async function importTransactionReport(csvText: string): Promise<PnrReportSyncResult> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/import-transaction-report`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ csv_text: csvText }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Transaction Report import failed"));
+  return res.json();
+}
+
+export function describePnrReportSync(res: PnrReportSyncResult, source: string): string {
+  const retired = res.retired ?? { cancelled: 0, changed: 0, flown: 0 };
+  const parts = [
+    `${source}: ${res.active_pnrs ?? res.fetched} active PNR(s), ${res.legs_to_watch ?? res.fetched} flight leg(s) watched (${res.newly_enrolled} new).`,
+  ];
+  if (res.report_rows != null) {
+    parts.push(
+      `Stopped watching ${retired.cancelled} cancelled, ${retired.changed} changed and ${retired.flown} flown leg(s).`
+    );
+  }
+  for (const warning of res.warnings ?? []) parts.push(`Note: ${warning}`);
+  return parts.join(" ");
 }
 
 export async function searchFlights(payload: {
@@ -392,5 +432,213 @@ export async function getJobStatus(jobId: string): Promise<JobRunItem> {
 export async function cancelJobRun(jobId: string): Promise<JobRunItem> {
   const res = await fetch(`${API_BASE}/jobs/${jobId}/cancel`, { method: "POST" });
   if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to stop price check"));
+  return res.json();
+}
+
+export interface IndiGoGuardSnapshot {
+  session_partition: string;
+  home_url: string;
+  manage_booking_url: string;
+  whitelisted_origins: string[];
+  otp_timeout_seconds: number;
+  status: string;
+  status_message: string | null;
+  rate_limiter: {
+    concurrency: number;
+    active: boolean;
+    queued_live: number;
+    queued_background: number;
+    requests_last_minute: number;
+    max_per_minute: number;
+    requests_last_hour: number;
+    max_per_hour: number;
+    cooldown_remaining_ms: number;
+  };
+  circuit_breaker: {
+    state: "closed" | "open";
+    status_label: string;
+    consecutive_trips: number;
+    cooldown_until: string | null;
+    remaining_cooldown_ms: number;
+    last_reason: string | null;
+  };
+  recent_captured_count: number;
+  recent_events: Array<{
+    url: string;
+    method: string;
+    status: number;
+    transport: string;
+    captured_at: string;
+  }>;
+}
+
+export async function getIndiGoGuardStatus(): Promise<IndiGoGuardSnapshot> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/guard-status`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load IndiGo guard status"));
+  return res.json();
+}
+
+export async function resetIndiGoCooldown(): Promise<IndiGoGuardSnapshot> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/reset-cooldown`, { method: "POST" });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to reset IndiGo cooldown"));
+  return res.json();
+}
+
+export async function inspectIndiGoManageBooking(payload: {
+  pnr: string;
+  last_name: string;
+  account_role?: "main_pnr" | "search_pricing";
+}): Promise<{
+  result: { pnr: string; last_name: string; url: string; captured_events: unknown[] };
+  guard: IndiGoGuardSnapshot;
+}> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/manage-booking`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Manage booking inspection failed"));
+  return res.json();
+}
+
+export interface TenantConfig {
+  id: string;
+  slug: string;
+  name: string;
+  price_watch_enabled: boolean;
+  subscription_status: "active" | "past_due" | "unpaid" | "trial";
+  default_min_savings_amount: number;
+  default_min_savings_pct: number;
+}
+
+export interface SaaSPriceWatchItem {
+  id: string;
+  tenant_id: string;
+  booking_id: string;
+  booking_ref: string;
+  service_type: "flight" | "hotel";
+  supplier_code: string;
+  pnr: string;
+  passenger_last_name: string;
+  flight_number: string;
+  origin: string;
+  destination: string;
+  depart_at: string;
+  arrive_at: string | null;
+  cabin_class: string;
+  corporate_code: string | null;
+  is_corporate: boolean;
+  booked_amount: number;
+  currency: string;
+  status: "active" | "price_dropped" | "failing" | "paused" | "cancelled" | "changed" | "flown";
+  current_amount: number | null;
+  price_delta: number | null;
+  last_checked_at: string | null;
+  next_check_at: string | null;
+  consecutive_failures: number;
+  failure_code: string | null;
+  failure_reason: string | null;
+  created_at: string;
+}
+
+export interface PriceWatchKpis {
+  total_count: number;
+  active_count: number;
+  price_dropped_count: number;
+  failing_count: number;
+  paused_count: number;
+  total_potential_savings_minor: number;
+}
+
+export interface PriceWatchListResponse {
+  tenant: TenantConfig;
+  kpis: PriceWatchKpis;
+  items: SaaSPriceWatchItem[];
+}
+
+export interface PriceWatchSnapshotItem {
+  id: string;
+  watch_id: string;
+  checked_amount: number;
+  currency: string;
+  raw_fare_meta: Record<string, unknown> | null;
+  checked_at: string;
+}
+
+export function formatMinorCurrency(minorAmount: number | null | undefined, currency = "INR"): string {
+  if (minorAmount == null) return "—";
+  const major = minorAmount / 100;
+  try {
+    return new Intl.NumberFormat("en-IN", {
+      style: "currency",
+      currency: currency || "INR",
+      maximumFractionDigits: major % 1 === 0 ? 0 : 2,
+    }).format(major);
+  } catch {
+    return `${currency} ${major.toLocaleString("en-IN")}`;
+  }
+}
+
+export async function listSaaSPriceWatches(
+  status?: string,
+  q?: string
+): Promise<PriceWatchListResponse> {
+  const params = new URLSearchParams();
+  if (status && status !== "all") params.set("status", status);
+  if (q && q.trim()) params.set("q", q.trim());
+  const qs = params.toString();
+  const res = await fetch(`${API_BASE}/price-watches${qs ? `?${qs}` : ""}`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load price watches"));
+  return res.json();
+}
+
+export async function recheckSaaSPriceWatch(
+  watchId: string
+): Promise<{ watch: SaaSPriceWatchItem; evaluation?: Record<string, unknown>; error?: string }> {
+  const res = await fetch(`${API_BASE}/price-watches/${watchId}/recheck`, { method: "POST" });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Re-check failed"));
+  return res.json();
+}
+
+export async function updateSaaSPriceWatchStatus(
+  watchId: string,
+  action: "active" | "paused" | "resolve"
+): Promise<SaaSPriceWatchItem> {
+  const res = await fetch(`${API_BASE}/price-watches/${watchId}/status`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Status update failed"));
+  return res.json();
+}
+
+export async function listPriceWatchSnapshots(
+  watchId: string
+): Promise<PriceWatchSnapshotItem[]> {
+  const res = await fetch(`${API_BASE}/price-watches/${watchId}/snapshots`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load fare snapshots"));
+  return res.json();
+}
+
+export async function deleteSaaSPriceWatch(watchId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/price-watches/${watchId}`, { method: "DELETE" });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to delete watch"));
+}
+
+export async function runPriceWatchSchedulerTick(enforceDue = false): Promise<{
+  job_id: string;
+  due_watches: number;
+  deduplicated_lookups: number;
+  checked: number;
+  succeeded: number;
+  failed: number;
+  deferred_by_breaker: number;
+}> {
+  const res = await fetch(
+    `${API_BASE}/price-watches/scheduler/tick?enforce_due=${enforceDue ? "true" : "false"}`,
+    { method: "POST" }
+  );
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Scheduler tick failed"));
   return res.json();
 }

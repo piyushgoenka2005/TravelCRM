@@ -1,8 +1,9 @@
 import json
 import logging
+import random
 import threading
 import time as py_time
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -11,18 +12,35 @@ from sqlalchemy.orm import Session
 
 import app.db as db_module
 from app.connectors.base import FlightOffer, PnrRecord
-from app.connectors.indigo import CONNECTORS, IndigoConnector, PortalSessionExpiredError
+from app.connectors.indigo import (
+    CONNECTORS,
+    IndigoConnector,
+    PortalSessionExpiredError,
+    TransactionReportSummary,
+)
+from app.connectors.indigo_guard import (
+    CircuitOpenError,
+    RequestPriority,
+    get_supplier_guard,
+    indigo_guard,
+    normalize_supplier_code,
+)
 from app.connectors.indigo_ndc import ndc_connector
 from app.db import (
+    AgencyTenant,
     AlertLog,
+    Booking,
     FareHistory,
     JobRun,
     NdcConnection,
     OtpInbox,
     PnrWatch,
+    PriceWatch,
+    PriceWatchSnapshot,
     VendorConnection,
     decrypt_secret,
     encrypt_secret,
+    ensure_default_tenant,
     settings,
     utc_now,
 )
@@ -45,6 +63,9 @@ class PortalOtpRequiredError(RuntimeError):
         self.account_role = account_role
         self.otp_email_id = otp_email_id
         self.login_id = login_id
+
+
+CLOSED_WATCH_STATUSES = ("cancelled", "changed", "flown")
 
 
 def is_portal_connection_usable(conn: VendorConnection | None) -> bool:
@@ -74,8 +95,199 @@ def next_ist_check_slot(now: datetime | None = None) -> datetime:
     return next_day.astimezone(UTC)
 
 
+def to_minor_units(amount_major: float) -> int:
+    """Convert major currency units (e.g. INR/USD) into integer minor units (paise/cents)."""
+    return round(float(amount_major) * 100)
+
+
+def from_minor_units(amount_minor: int | None) -> float | None:
+    """Convert integer minor units back to major decimal currency units."""
+    if amount_minor is None:
+        return None
+    return round(amount_minor / 100.0, 2)
+
+
+def compute_adaptive_next_check_at(
+    depart_at: datetime,
+    now: datetime | None = None,
+    *,
+    apply_jitter: bool = True,
+) -> datetime:
+    """Schedule checks every 4-6h within 7d of departure, else every 12-24h, with jitter."""
+    ref_now = now or utc_now()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+    dep = depart_at if depart_at.tzinfo is not None else depart_at.replace(tzinfo=UTC)
+    horizon = dep - ref_now
+
+    if horizon <= timedelta(days=7):
+        base_minutes = random.randint(240, 360) if apply_jitter else 300
+        jitter_minutes = random.randint(-15, 25) if apply_jitter else 0
+    else:
+        base_minutes = random.randint(720, 1440) if apply_jitter else 1080
+        jitter_minutes = random.randint(-30, 45) if apply_jitter else 0
+
+    total_minutes = max(15, base_minutes + jitter_minutes)
+    return ref_now + timedelta(minutes=total_minutes)
+
+
+def deduplicate_price_watch_rows(watches: list[PriceWatch]) -> list[PriceWatch]:
+    """Keep the freshest record for each tenant-scoped PNR flight leg."""
+    canonical: dict[tuple[str, str, str, str, str, date], PriceWatch] = {}
+
+    def timestamp(value: datetime | None) -> float:
+        if value is None:
+            return float("-inf")
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.timestamp()
+
+    for watch in watches:
+        key = (
+            watch.tenant_id,
+            watch.pnr.strip().upper(),
+            watch.flight_number.strip().upper(),
+            watch.origin.strip().upper(),
+            watch.destination.strip().upper(),
+            watch.depart_at.date(),
+        )
+        current = canonical.get(key)
+        if current is None or (
+            timestamp(watch.last_checked_at),
+            timestamp(watch.created_at),
+            watch.id,
+        ) > (
+            timestamp(current.last_checked_at),
+            timestamp(current.created_at),
+            current.id,
+        ):
+            canonical[key] = watch
+
+    return list(canonical.values())
+
+
+def ensure_price_watch_for_pnr_record(
+    db: Session,
+    *,
+    tenant: AgencyTenant,
+    pnr: str,
+    passenger_last_name: str,
+    supplier_code: str,
+    origin: str,
+    destination: str,
+    travel_date: date,
+    flight_number: str,
+    cabin: str,
+    paid_fare: float,
+    corporate_code: str | None = None,
+    is_corporate: bool = False,
+    pax_count: int = 1,
+    booking_ref: str | None = None,
+    service_type: str = "flight",
+    currency: str = "INR",
+) -> PriceWatch:
+    """Create canonical Booking + PriceWatch records idempotently when a PNR watch is enrolled."""
+    norm_pnr = pnr.strip().upper()
+    norm_flt = flight_number.strip().upper()
+    norm_supplier = normalize_supplier_code(supplier_code)
+    depart_dt = datetime.combine(travel_date, time(9, 0), tzinfo=UTC)
+    arrive_dt = depart_dt + timedelta(hours=2)
+
+    existing_rows = db.scalars(
+        select(PriceWatch).where(
+            PriceWatch.tenant_id == tenant.id,
+            PriceWatch.pnr == norm_pnr,
+            PriceWatch.flight_number == norm_flt,
+            PriceWatch.origin == origin.upper(),
+            PriceWatch.destination == destination.upper(),
+        )
+        .order_by(desc(PriceWatch.last_checked_at), desc(PriceWatch.created_at))
+    ).all()
+    existing = next(
+        (watch for watch in existing_rows if watch.depart_at.date() == travel_date),
+        None,
+    )
+    if existing is not None:
+        existing.pax_count = pax_count
+        # Keep the watch in step with the latest report (add-ons, pax changes, corporate code).
+        existing.booked_amount = to_minor_units(paid_fare)
+        if corporate_code:
+            existing.corporate_code = corporate_code.strip().upper()
+            existing.is_corporate = True
+        elif is_corporate:
+            existing.is_corporate = True
+        if existing.status in CLOSED_WATCH_STATUSES:
+            existing.status = "active"
+            existing.next_check_at = utc_now()
+        return existing
+
+    booked_minor = to_minor_units(paid_fare)
+    ref = (booking_ref or f"BK-{norm_pnr}").strip().upper()
+
+    booking = db.scalar(
+        select(Booking).where(
+            Booking.tenant_id == tenant.id,
+            Booking.booking_ref == ref,
+            Booking.pnr == norm_pnr,
+            Booking.flight_number == norm_flt,
+            Booking.origin == origin.upper(),
+            Booking.destination == destination.upper(),
+            Booking.depart_at == depart_dt,
+        )
+    )
+    if booking is None:
+        booking = Booking(
+            tenant_id=tenant.id,
+            booking_ref=ref,
+            service_type=service_type,
+            supplier_code=norm_supplier,
+            pnr=norm_pnr,
+            passenger_last_name=passenger_last_name.strip().upper(),
+            flight_number=norm_flt,
+            origin=origin.upper(),
+            destination=destination.upper(),
+            depart_at=depart_dt,
+            arrive_at=arrive_dt,
+            cabin_class=cabin,
+            corporate_code=corporate_code.strip().upper() if corporate_code else None,
+            is_corporate=is_corporate or bool(corporate_code),
+            pax_count=pax_count,
+            booked_amount=booked_minor,
+            currency=currency.upper(),
+        )
+        db.add(booking)
+        db.flush()
+
+    pw = PriceWatch(
+        tenant_id=tenant.id,
+        booking_id=booking.id,
+        booking_ref=booking.booking_ref,
+        service_type=booking.service_type,
+        supplier_code=booking.supplier_code,
+        pnr=booking.pnr,
+        passenger_last_name=booking.passenger_last_name,
+        flight_number=booking.flight_number,
+        origin=booking.origin,
+        destination=booking.destination,
+        depart_at=booking.depart_at,
+        arrive_at=booking.arrive_at,
+        cabin_class=booking.cabin_class,
+        corporate_code=booking.corporate_code,
+        is_corporate=booking.is_corporate,
+        pax_count=pax_count,
+        booked_amount=booked_minor,
+        currency=booking.currency,
+        status="active",
+        next_check_at=utc_now(),
+    )
+    db.add(pw)
+    db.flush()
+    return pw
+
+
 def upsert_pnr_records(db: Session, records: list[PnrRecord]) -> tuple[int, int]:
-    """Insert new upcoming PNR watches cleanly without duplicating existing legs."""
+    """Insert new upcoming PNR watches and linked SaaS PriceWatches without duplicates."""
+    tenant = ensure_default_tenant(db)
     added = 0
     for record in records:
         exists = db.scalar(
@@ -85,6 +297,16 @@ def upsert_pnr_records(db: Session, records: list[PnrRecord]) -> tuple[int, int]
                 PnrWatch.travel_date == record.travel_date,
             )
         )
+        if exists is not None:
+            exists.paid_fare = record.paid_fare
+            exists.pax_count = record.pax_count
+            if record.corporate_code:
+                exists.corporate_code = record.corporate_code
+                exists.is_corporate = True
+            if record.fare_family:
+                exists.fare_family = record.fare_family
+            if exists.status in CLOSED_WATCH_STATUSES:
+                exists.status = "active"
         if exists is None:
             db.add(
                 PnrWatch(
@@ -110,6 +332,22 @@ def upsert_pnr_records(db: Session, records: list[PnrRecord]) -> tuple[int, int]
                 )
             )
             added += 1
+        ensure_price_watch_for_pnr_record(
+            db,
+            tenant=tenant,
+            pnr=record.pnr,
+            passenger_last_name=record.passenger_last_name,
+            supplier_code="indigo_6e",
+            origin=record.origin,
+            destination=record.destination,
+            travel_date=record.travel_date,
+            flight_number=record.flight_number,
+            cabin=record.cabin,
+            paid_fare=record.paid_fare,
+            corporate_code=record.corporate_code,
+            is_corporate=record.is_corporate,
+            pax_count=record.pax_count,
+        )
     db.commit()
     return len(records), added
 
@@ -213,7 +451,11 @@ def auto_relogin_portal_connection(db: Session, conn: VendorConnection) -> str:
         db.commit()
         raise RuntimeError(msg)
 
-    otp_code = wait_and_capture_otp(db, conn, started_at=started_at, max_wait_seconds=75)
+    otp_code = indigo_guard.otp_provider.auto_capture_otp(
+        account_role=conn.account_role,
+        login_id=conn.login_id,
+        email_id=conn.otp_email_id,
+    ) or wait_and_capture_otp(db, conn, started_at=started_at, max_wait_seconds=75)
     if not otp_code:
         conn.status = "awaiting_otp"
         msg = f"IndiGo session expired. OTP sent to {conn.otp_email_id} — enter OTP to continue."
@@ -240,8 +482,81 @@ def auto_relogin_portal_connection(db: Session, conn: VendorConnection) -> str:
     return fresh_session
 
 
-def sync_portal_pnrs_for_conn(db: Session, main_conn: VendorConnection) -> tuple[int, int]:
-    """Fallback ingestion via isolated Agent Portal Playwright connector with auto-relogin."""
+def retire_closed_pnr_watches(
+    db: Session, summary: TransactionReportSummary, *, today: date | None = None
+) -> dict[str, int]:
+    """Stop watching legs that the main-account report shows as cancelled, changed or flown.
+
+    PNRs that are absent from the report are left alone: they may simply be older than the
+    report's date window.
+    """
+    ref_today = today or datetime.now(IST_TZ).date()
+    current_legs = {
+        (r.pnr, r.flight_number.upper(), r.origin, r.destination, r.travel_date)
+        for r in summary.records
+    }
+    counts = {"cancelled": 0, "changed": 0, "flown": 0}
+
+    def _closing_status(pnr: str, flight: str, origin: str, dest: str, travel: date) -> str | None:
+        if pnr in summary.cancelled_pnrs:
+            return "cancelled"
+        if travel < ref_today or pnr in summary.flown_pnrs:
+            return "flown"
+        if pnr in summary.active_pnrs and (pnr, flight.upper(), origin, dest, travel) not in current_legs:
+            return "changed"
+        return None
+
+    for legacy in db.scalars(
+        select(PnrWatch).where(PnrWatch.status.not_in(CLOSED_WATCH_STATUSES))
+    ).all():
+        new_status = _closing_status(
+            legacy.pnr, legacy.flight_number, legacy.origin, legacy.destination, legacy.travel_date
+        )
+        if new_status:
+            legacy.status = new_status
+
+    for watch in db.scalars(
+        select(PriceWatch).where(PriceWatch.status.not_in(CLOSED_WATCH_STATUSES))
+    ).all():
+        new_status = _closing_status(
+            watch.pnr, watch.flight_number, watch.origin, watch.destination, watch.depart_at.date()
+        )
+        if new_status:
+            watch.status = new_status
+            counts[new_status] += 1
+
+    db.commit()
+    return counts
+
+
+def apply_transaction_report(db: Session, summary: TransactionReportSummary) -> dict:
+    """Enrol active legs from a Transaction Report and retire closed ones."""
+    fetched, added = upsert_pnr_records(db, summary.records)
+    retired = retire_closed_pnr_watches(db, summary)
+    result: dict = {
+        "fetched": fetched,
+        "newly_enrolled": added,
+        "retired": retired,
+        **summary.as_counts(),
+        "warnings": [],
+    }
+    if summary.date_range_applied is False:
+        result["warnings"].append(
+            "The report date range could not be set automatically, so IndiGo's default range "
+            "was used. Bookings made before that range are missing: download a wider "
+            "Transaction Report from Agent Portal -> My Report and import it."
+        )
+    if summary.unknown_fare_pnrs:
+        result["warnings"].append(
+            f"{len(summary.unknown_fare_pnrs)} PNR(s) were booked before the report's date range, "
+            "so their paid fare is unknown and they are not watched. Use a wider report range."
+        )
+    return result
+
+
+def sync_portal_report_for_conn(db: Session, main_conn: VendorConnection) -> dict:
+    """Fetch the main account's Transaction Report (with auto-relogin) and apply it."""
+    connector = CONNECTORS["indigo"]
     session_data = (
         decrypt_secret(main_conn.encrypted_session_data)
         if main_conn.encrypted_session_data
@@ -250,11 +565,17 @@ def sync_portal_pnrs_for_conn(db: Session, main_conn: VendorConnection) -> tuple
     try:
         if main_conn.status != "connected":
             session_data = auto_relogin_portal_connection(db, main_conn)
-        records = CONNECTORS["indigo"].fetch_pnrs(session_data=session_data)
+        summary = connector.fetch_pnr_report(session_data=session_data)
     except PortalSessionExpiredError:
         session_data = auto_relogin_portal_connection(db, main_conn)
-        records = CONNECTORS["indigo"].fetch_pnrs(session_data=session_data)
-    return upsert_pnr_records(db, records)
+        summary = connector.fetch_pnr_report(session_data=session_data)
+    return apply_transaction_report(db, summary)
+
+
+def sync_portal_pnrs_for_conn(db: Session, main_conn: VendorConnection) -> tuple[int, int]:
+    """Backward-compatible wrapper returning (legs fetched, newly enrolled)."""
+    result = sync_portal_report_for_conn(db, main_conn)
+    return result["fetched"], result["newly_enrolled"]
 
 
 def is_offer_comparable(watch: PnrWatch, offer: FlightOffer) -> bool:
@@ -360,48 +681,6 @@ def evaluate_watch_against_offers(
     }
 
 
-def _select_portal_fare_connection(db: Session) -> VendorConnection | None:
-    """Prefer dedicated search_pricing portal connection, falling back to main_pnr."""
-    for role in ("search_pricing", "main_pnr"):
-        conn = db.scalar(
-            select(VendorConnection).where(
-                VendorConnection.vendor_code == "indigo",
-                VendorConnection.account_role == role,
-            )
-        )
-        if is_portal_connection_usable(conn):
-            return conn
-    return None
-
-
-def _run_portal_flight_search(
-    portal_conn: VendorConnection,
-    *,
-    origin: str,
-    destination: str,
-    travel_date: date,
-    cabin: str,
-    session_data: str | None,
-) -> list[FlightOffer]:
-    connector = CONNECTORS["indigo"]
-    if portal_conn.account_role == "search_pricing":
-        return connector.search_flights(
-            origin=origin,
-            destination=destination,
-            travel_date=travel_date,
-            cabin=cabin,
-            session_data=session_data,
-        )
-    return connector.search_flights(
-        origin=origin,
-        destination=destination,
-        travel_date=travel_date,
-        cabin=cabin,
-        session_data=session_data,
-        account_role=portal_conn.account_role,
-    )
-
-
 def fetch_live_offers_for_bucket(
     db: Session,
     *,
@@ -410,9 +689,11 @@ def fetch_live_offers_for_bucket(
     travel_date: date,
     cabin: str,
     corporate_code: str | None = None,
+    flight_number: str | None = None,
+    passenger_count: int = 1,
 ) -> list[FlightOffer]:
-    """Query IndiGo NDC API first, or Agent Portal fallback (with auto-relogin) if configured."""
-    if settings.ndc_monitoring_enabled:
+    """Prefer configured NDC for single-passenger lookups; otherwise search the public site."""
+    if settings.ndc_monitoring_enabled and passenger_count == 1:
         ndc_conn = db.scalar(
             select(NdcConnection)
             .where(NdcConnection.provider == "indigo_ndc", NdcConnection.status == "connected")
@@ -422,47 +703,26 @@ def fetch_live_offers_for_bucket(
             token = ndc_connector.ensure_valid_token(ndc_conn)
             session_data = _build_ndc_session_payload(ndc_conn, token)
             db.commit()
-            return ndc_connector.search_flights(
+            offers = ndc_connector.search_flights(
                 origin=origin,
                 destination=destination,
                 travel_date=travel_date,
                 cabin=cabin,
                 session_data=session_data,
                 corporate_code=corporate_code,
+                flight_number=flight_number,
+                passenger_count=passenger_count,
             )
+            return offers
 
-    if settings.portal_fallback_enabled:
-        portal_conn = _select_portal_fare_connection(db)
-        if portal_conn is not None:
-            session_data = (
-                decrypt_secret(portal_conn.encrypted_session_data)
-                if portal_conn.encrypted_session_data
-                else None
-            )
-            try:
-                if portal_conn.status != "connected":
-                    session_data = auto_relogin_portal_connection(db, portal_conn)
-                return _run_portal_flight_search(
-                    portal_conn,
-                    origin=origin,
-                    destination=destination,
-                    travel_date=travel_date,
-                    cabin=cabin,
-                    session_data=session_data,
-                )
-            except PortalSessionExpiredError:
-                session_data = auto_relogin_portal_connection(db, portal_conn)
-                return _run_portal_flight_search(
-                    portal_conn,
-                    origin=origin,
-                    destination=destination,
-                    travel_date=travel_date,
-                    cabin=cabin,
-                    session_data=session_data,
-                )
-
-    raise RuntimeError(
-        "No connected IndiGo fare source. Connect IndiGo NDC API (or Portal Fallback) on Suppliers."
+    return CONNECTORS["indigo"].search_flights(
+        origin=origin,
+        destination=destination,
+        travel_date=travel_date,
+        cabin=cabin,
+        corporate_code=corporate_code,
+        flight_number=flight_number,
+        passenger_count=passenger_count,
     )
 
 
@@ -535,6 +795,7 @@ def run_monitoring_cycle(
     existing_job_id: str | None = None,
     skip_checked_since: datetime | None = None,
     cancel_event: threading.Event | None = None,
+    use_price_watches: bool = False,
 ) -> dict:
     """Sync active PNRs (optional), check clubbed route+date buckets, and persist live progress."""
     if existing_job_id:
@@ -595,38 +856,82 @@ def run_monitoring_cycle(
                         sync_error = str(exc)
 
         now = utc_now()
-        today = date.today()
-        stmt = select(PnrWatch).where(
-            PnrWatch.status == "active",
-            PnrWatch.travel_date >= today,
-        )
-        if enforce_due:
-            stmt = stmt.where(PnrWatch.next_check_at <= now)
-        if skip_checked_since is not None:
-            stmt = stmt.where(
-                or_(
-                    PnrWatch.last_checked_at.is_(None),
-                    PnrWatch.last_checked_at < skip_checked_since,
-                    PnrWatch.last_error.is_not(None),
+        tenants_by_id: dict[str, AgencyTenant] = {}
+        buckets: dict[
+            tuple[str, str, str, str, date, str, str | None, int], list[PriceWatch | PnrWatch]
+        ] = {}
+        if use_price_watches:
+            stmt = (
+                select(PriceWatch, AgencyTenant)
+                .join(AgencyTenant, PriceWatch.tenant_id == AgencyTenant.id)
+                .where(
+                    PriceWatch.status.in_(("active", "failing", "price_dropped")),
+                    PriceWatch.depart_at > now,
+                    AgencyTenant.price_watch_enabled.is_(True),
+                    AgencyTenant.subscription_status != "unpaid",
                 )
             )
-        due_watches = db.scalars(stmt).all()
-
-        buckets: dict[tuple[str, str, date, str, str | None], list[PnrWatch]] = {}
-        for watch in due_watches:
-            corp_key = watch.corporate_code.upper() if watch.corporate_code else None
-            key = (
-                watch.origin.upper(),
-                watch.destination.upper(),
-                watch.travel_date,
-                watch.cabin,
-                corp_key,
+            if enforce_due:
+                stmt = stmt.where(PriceWatch.next_check_at <= now)
+            if skip_checked_since is not None:
+                stmt = stmt.where(
+                    or_(
+                        PriceWatch.last_checked_at.is_(None),
+                        PriceWatch.last_checked_at < skip_checked_since,
+                        PriceWatch.failure_code.is_not(None),
+                    )
+                )
+            matched_rows = db.execute(stmt).all()
+            tenants_by_id = {tenant.id: tenant for _, tenant in matched_rows}
+            due_watches: list[PriceWatch | PnrWatch] = deduplicate_price_watch_rows(
+                [watch for watch, _ in matched_rows]
             )
-            buckets.setdefault(key, []).append(watch)
+            for watch in due_watches:
+                corp_key = watch.corporate_code.upper() if watch.corporate_code else None
+                key = (
+                    watch.tenant_id,
+                    watch.supplier_code,
+                    watch.origin.upper(),
+                    watch.destination.upper(),
+                    watch.depart_at.date(),
+                    watch.cabin_class,
+                    corp_key,
+                    watch.pax_count,
+                )
+                buckets.setdefault(key, []).append(watch)
+        else:
+            stmt = select(PnrWatch).where(
+                PnrWatch.status == "active",
+                PnrWatch.travel_date >= date.today(),
+            )
+            if enforce_due:
+                stmt = stmt.where(PnrWatch.next_check_at <= now)
+            if skip_checked_since is not None:
+                stmt = stmt.where(
+                    or_(
+                        PnrWatch.last_checked_at.is_(None),
+                        PnrWatch.last_checked_at < skip_checked_since,
+                        PnrWatch.last_error.is_not(None),
+                    )
+                )
+            due_watches = db.scalars(stmt).all()
+            for watch in due_watches:
+                corp_key = watch.corporate_code.upper() if watch.corporate_code else None
+                key = (
+                    "legacy",
+                    watch.vendor_code,
+                    watch.origin.upper(),
+                    watch.destination.upper(),
+                    watch.travel_date,
+                    watch.cabin,
+                    corp_key,
+                    watch.pax_count,
+                )
+                buckets.setdefault(key, []).append(watch)
 
         ordered_buckets = sorted(
             buckets.items(),
-            key=lambda item: (item[0][2], item[0][0], item[0][1]),
+            key=lambda item: (item[0][4], item[0][2], item[0][3]),
         )
 
         job.items_total = len(due_watches)
@@ -645,7 +950,16 @@ def run_monitoring_cycle(
         failed = 0
         first_error: str | None = None
 
-        for (origin, destination, travel_date, cabin, corp_code), bucket_watches in ordered_buckets:
+        for (
+            _,
+            _,
+            origin,
+            destination,
+            travel_date,
+            cabin,
+            corp_code,
+            passenger_count,
+        ), bucket_watches in ordered_buckets:
             db.refresh(job)
             if job.cancel_requested or (cancel_event is not None and cancel_event.is_set()):
                 job.status = "cancelled"
@@ -682,6 +996,7 @@ def run_monitoring_cycle(
                     travel_date=travel_date,
                     cabin=cabin,
                     corporate_code=corp_code,
+                    passenger_count=passenger_count,
                 )
             except PortalOtpRequiredError as exc:
                 job.items_total = len(due_watches)
@@ -701,13 +1016,49 @@ def run_monitoring_cycle(
                 job.finished_at = utc_now()
                 db.commit()
                 raise
+            except CircuitOpenError as exc:
+                job.items_total = len(due_watches)
+                job.items_succeeded = succeeded
+                job.items_failed = failed
+                job.route_date_searches = len(ordered_buckets)
+                job.buckets_total = len(ordered_buckets)
+                job.status = exc.status_label
+                job.current_step = (
+                    f"Cooldown active ({max(1, exc.remaining_seconds // 60)}m) — stopped safely"
+                )
+                job.error_summary = str(exc)
+                job.finished_at = utc_now()
+                db.commit()
+                return {
+                    "job_id": job.id,
+                    "synced_fetched": synced_fetched,
+                    "synced_new": synced_new,
+                    "sync_error": sync_error,
+                    "route_date_searches": len(ordered_buckets),
+                    "checked": len(results),
+                    "succeeded": succeeded,
+                    "failed": failed,
+                    "first_error": str(exc),
+                    "rate_limited": True,
+                    "results": results,
+                }
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                 err_msg = str(exc)
                 if first_error is None:
                     first_error = err_msg
+                failure_code, failure_reason = classify_watch_failure(err_msg)
                 for watch in bucket_watches:
-                    watch.last_checked_at = now
-                    watch.last_error = err_msg
+                    if isinstance(watch, PriceWatch):
+                        record_price_watch_failure(
+                            db,
+                            watch,
+                            failure_code=failure_code,
+                            failure_reason=failure_reason,
+                            now=now,
+                        )
+                    else:
+                        watch.last_checked_at = now
+                        watch.last_error = err_msg
                     failed += 1
                     results.append(
                         {"watch_id": watch.id, "pnr": watch.pnr, "status": "error", "error": err_msg}
@@ -718,11 +1069,17 @@ def run_monitoring_cycle(
                 continue
 
             for watch in bucket_watches:
-                res = evaluate_watch_against_offers(db, watch, offers, now)
-                if res.get("status") == "error":
-                    failed += 1
+                if isinstance(watch, PriceWatch):
+                    res = evaluate_price_watch_against_offers(
+                        db,
+                        watch,
+                        offers,
+                        now=now,
+                        tenant=tenants_by_id[watch.tenant_id],
+                    )
                 else:
-                    succeeded += 1
+                    res = evaluate_watch_against_offers(db, watch, offers, now)
+                succeeded += 1
                 results.append(res)
 
             job.items_succeeded = succeeded
@@ -810,6 +1167,7 @@ def start_async_monitoring_job(
                     existing_job_id=job_id,
                     skip_checked_since=skip_since,
                     cancel_event=cancel_evt,
+                    use_price_watches=True,
                 )
             except PortalOtpRequiredError:
                 # Job state and OTP challenge metadata already committed cleanly.
@@ -851,3 +1209,344 @@ def cancel_monitoring_job(db: Session, job_id: str) -> JobRun | None:
     db.commit()
     db.refresh(job)
     return job
+
+
+# ==================== SAAS PRICE WATCH EVALUATION & SCHEDULER ====================
+
+
+def classify_watch_failure(reason: str) -> tuple[str, str]:
+    """Map an error string cleanly into a canonical PriceWatch failure code and reason."""
+    low = reason.lower()
+    if "otp" in low or "verification" in low or "2fa" in low:
+        return ("OTP_REQUIRED", reason)
+    if "credential" in low or "password" in low or "login" in low or "unauthorized" in low:
+        return ("CREDENTIALS_EXPIRED", reason)
+    if "invalid pnr" in low or "not found" in low or "pnr" in low:
+        return ("INVALID_PNR", reason)
+    return ("SUPPLIER_ERROR", reason)
+
+
+def record_price_watch_failure(
+    db: Session,
+    watch: PriceWatch,
+    *,
+    failure_code: str,
+    failure_reason: str,
+    now: datetime | None = None,
+) -> None:
+    """Increment failure streak and transition to `failing` after 3 consecutive failures."""
+    ref_now = now or utc_now()
+    watch.consecutive_failures += 1
+    watch.failure_code = failure_code
+    watch.failure_reason = failure_reason
+    watch.last_checked_at = ref_now
+    watch.next_check_at = compute_adaptive_next_check_at(watch.depart_at, ref_now)
+    if watch.consecutive_failures >= 3:
+        watch.status = "failing"
+    db.commit()
+
+
+def is_saas_offer_comparable(watch: PriceWatch, offer: FlightOffer) -> bool:
+    """Filter live offers for matching flight, cabin class, and corporate fare segment."""
+    if offer.comparison_status != "comparable":
+        return False
+    if watch.flight_number and offer.flight_number.upper() != watch.flight_number.upper():
+        return False
+    if offer.cabin.lower() != watch.cabin_class.lower():
+        return False
+    if watch.is_corporate:
+        if not offer.is_corporate:
+            return False
+        if (
+            watch.corporate_code
+            and offer.corporate_code
+            and watch.corporate_code.upper() != offer.corporate_code.upper()
+        ):
+            return False
+    elif offer.is_corporate:
+        return False
+    return True
+
+
+def evaluate_price_watch_against_offers(
+    db: Session,
+    watch: PriceWatch,
+    offers: list[FlightOffer],
+    now: datetime | None = None,
+    *,
+    tenant: AgencyTenant | None = None,
+) -> dict:
+    """Normalize fare in minor units, compute price_delta, snapshot JSONB meta, and alert."""
+    ref_now = now or utc_now()
+    if tenant is None:
+        tenant = db.get(AgencyTenant, watch.tenant_id) or ensure_default_tenant(db)
+
+    matching = [offer for offer in offers if is_saas_offer_comparable(watch, offer)]
+    matching.sort(key=lambda offer: offer.total_fare)
+    best = matching[0] if matching else None
+
+    watch.last_checked_at = ref_now
+    watch.next_check_at = compute_adaptive_next_check_at(watch.depart_at, ref_now)
+
+    if best is None:
+        db.commit()
+        return {"watch_id": watch.id, "pnr": watch.pnr, "status": "no_matching_offer"}
+
+    checked_amount = to_minor_units(best.total_fare)
+    price_delta = watch.booked_amount - checked_amount
+
+    watch.current_amount = checked_amount
+    watch.price_delta = price_delta
+    watch.consecutive_failures = 0
+    watch.failure_code = None
+    watch.failure_reason = None
+
+    snapshot = PriceWatchSnapshot(
+        watch_id=watch.id,
+        checked_amount=checked_amount,
+        currency=watch.currency,
+        raw_fare_meta={
+            "vendor_code": best.vendor_code,
+            "vendor_name": best.vendor_name,
+            "flight_number": best.flight_number,
+            "fare_family": best.fare_family,
+            "fare_basis": best.fare_basis,
+            "is_corporate": best.is_corporate,
+            "corporate_code": best.corporate_code,
+            "refundable": best.refundable,
+            "offer_ref": best.offer_ref,
+            "total_fare_major": best.total_fare,
+        },
+        checked_at=ref_now,
+    )
+    db.add(snapshot)
+
+    pct_threshold = round(watch.booked_amount * (tenant.default_min_savings_pct / 100.0))
+    threshold_minor = max(tenant.default_min_savings_amount, pct_threshold)
+
+    alert_sent = False
+    if price_delta >= threshold_minor:
+        watch.status = "price_dropped"
+        already_notified_lower = (
+            watch.last_notified_amount is not None and checked_amount >= watch.last_notified_amount
+        )
+        if not already_notified_lower:
+            checked_label = ref_now.astimezone(IST_TZ).strftime("%d %b %Y %H:%M IST")
+            net_savings_major = round(price_delta / 100.0, 2)
+            booked_major = round(watch.booked_amount / 100.0, 2)
+            current_major = round(checked_amount / 100.0, 2)
+            send_price_drop_notification(
+                pnr=watch.pnr,
+                route=f"{watch.origin}-{watch.destination}",
+                flight_number=watch.flight_number,
+                old_fare=booked_major,
+                new_fare=current_major,
+                net_savings=net_savings_major,
+                passenger_last_name=watch.passenger_last_name,
+                travel_date=str(watch.depart_at.date()),
+                checked_at=checked_label,
+            )
+            watch.last_notified_amount = checked_amount
+            alert_sent = True
+
+            # Record on AlertLog if a legacy PnrWatch is linked by PNR+flight
+            legacy = db.scalar(
+                select(PnrWatch).where(
+                    PnrWatch.pnr == watch.pnr,
+                    PnrWatch.flight_number == watch.flight_number,
+                )
+            )
+            if legacy is not None:
+                legacy.last_observed_fare = current_major
+                legacy.last_notified_fare = current_major
+                legacy.last_checked_at = ref_now
+                db.add(
+                    AlertLog(
+                        pnr_watch_id=legacy.id,
+                        pnr=watch.pnr,
+                        route=f"{watch.origin}-{watch.destination}",
+                        flight_number=watch.flight_number,
+                        vendor_code=best.vendor_code or "indigo",
+                        is_corporate=watch.is_corporate,
+                        corporate_code=watch.corporate_code,
+                        old_fare=booked_major,
+                        new_fare=current_major,
+                        net_savings=net_savings_major,
+                        channel="in_app",
+                        checked_at=ref_now,
+                        sent_at=ref_now,
+                    )
+                )
+    elif watch.status in ("price_dropped", "failing"):
+        watch.status = "active"
+
+    db.commit()
+    return {
+        "watch_id": watch.id,
+        "pnr": watch.pnr,
+        "status": watch.status,
+        "current_amount": checked_amount,
+        "price_delta": price_delta,
+        "alert_sent": alert_sent,
+    }
+
+
+def run_scheduler_tick(
+    db: Session,
+    *,
+    tenant_id: str | None = None,
+    enforce_due: bool = True,
+    trigger: str = "scheduler_tick",
+) -> dict:
+    """Select due PriceWatches, deduplicate by route/date, run low-priority checks cleanly."""
+    now = utc_now()
+    stmt = (
+        select(PriceWatch, AgencyTenant)
+        .join(AgencyTenant, PriceWatch.tenant_id == AgencyTenant.id)
+        .where(
+            PriceWatch.status.in_(("active", "failing")),
+            PriceWatch.depart_at > now,
+            AgencyTenant.price_watch_enabled.is_(True),
+            AgencyTenant.subscription_status != "unpaid",
+        )
+    )
+    if tenant_id:
+        stmt = stmt.where(PriceWatch.tenant_id == tenant_id)
+    if enforce_due:
+        stmt = stmt.where(PriceWatch.next_check_at <= now)
+
+    matched_rows = db.execute(stmt).all()
+    tenants_by_id = {tenant.id: tenant for _, tenant in matched_rows}
+    watches = deduplicate_price_watch_rows([watch for watch, _ in matched_rows])
+    rows = [(watch, tenants_by_id[watch.tenant_id]) for watch in watches]
+
+    buckets: dict[
+        tuple[str, str, str, str, date, str, str | None, int],
+        list[tuple[PriceWatch, AgencyTenant]],
+    ] = {}
+    for pw, tenant in rows:
+        corp_key = pw.corporate_code.upper() if pw.corporate_code else None
+        key = (
+            pw.tenant_id,
+            pw.supplier_code,
+            pw.origin.upper(),
+            pw.destination.upper(),
+            pw.depart_at.date(),
+            pw.cabin_class,
+            corp_key,
+            pw.pax_count,
+        )
+        buckets.setdefault(key, []).append((pw, tenant))
+
+    ordered_buckets = sorted(buckets.items(), key=lambda item: (item[0][4], item[0][2], item[0][3]))
+
+    job = JobRun(
+        job_type="price_watch_scheduler",
+        trigger=trigger,
+        status="running",
+        items_total=len(rows),
+        route_date_searches=len(ordered_buckets),
+        buckets_total=len(ordered_buckets),
+        current_step=f"Deduplicated {len(rows)} watch(es) into {len(ordered_buckets)} lookup(s)",
+        started_at=now,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+
+    checked = 0
+    succeeded = 0
+    failed = 0
+    deferred_by_breaker = 0
+    results: list[dict] = []
+    paused_suppliers: set[str] = set()
+
+    for (
+        t_id,
+        supplier_code,
+        origin,
+        destination,
+        depart_date,
+        cabin_class,
+        corp_code,
+        passenger_count,
+    ), items in ordered_buckets:
+        if supplier_code in paused_suppliers:
+            deferred_by_breaker += len(items)
+            continue
+
+        guard = get_supplier_guard(supplier_code)
+        if guard.circuit_breaker.is_open():
+            paused_suppliers.add(supplier_code)
+            deferred_by_breaker += len(items)
+            continue
+
+        try:
+            with guard.priority_scope(RequestPriority.BACKGROUND):
+                offers = fetch_live_offers_for_bucket(
+                    db,
+                    origin=origin,
+                    destination=destination,
+                    travel_date=depart_date,
+                    cabin=cabin_class,
+                    corporate_code=corp_code,
+                    passenger_count=passenger_count,
+                )
+        except CircuitOpenError as exc:
+            # Never count circuit-breaker deferrals as permanent failures
+            paused_suppliers.add(supplier_code)
+            deferred_by_breaker += len(items)
+            job.error_summary = str(exc)
+            continue
+        except PortalOtpRequiredError as exc:
+            for pw, _ in items:
+                record_price_watch_failure(
+                    db,
+                    pw,
+                    failure_code="OTP_REQUIRED",
+                    failure_reason=str(exc),
+                    now=now,
+                )
+                failed += 1
+                checked += 1
+            continue
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            code, reason = classify_watch_failure(str(exc))
+            for pw, _ in items:
+                record_price_watch_failure(
+                    db,
+                    pw,
+                    failure_code=code,
+                    failure_reason=reason,
+                    now=now,
+                )
+                failed += 1
+                checked += 1
+            continue
+
+        for pw, tenant in items:
+            res = evaluate_price_watch_against_offers(db, pw, offers, now=now, tenant=tenant)
+            results.append(res)
+            checked += 1
+            succeeded += 1
+
+        job.buckets_completed += 1
+        job.items_succeeded = succeeded
+        job.items_failed = failed
+        db.commit()
+
+    job.status = "rate_limited" if (paused_suppliers and deferred_by_breaker > 0 and succeeded == 0) else "completed"
+    job.current_step = f"Checked {checked} watch(es) across {len(ordered_buckets)} deduplicated route(s)"
+    job.finished_at = utc_now()
+    db.commit()
+
+    return {
+        "job_id": job.id,
+        "due_watches": len(rows),
+        "deduplicated_lookups": len(ordered_buckets),
+        "checked": checked,
+        "succeeded": succeeded,
+        "failed": failed,
+        "deferred_by_breaker": deferred_by_breaker,
+        "results": results,
+    }

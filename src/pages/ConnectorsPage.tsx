@@ -1,14 +1,19 @@
 import { FormEvent, useEffect, useState } from "react";
-import { KeyRound, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { Globe, KeyRound, RefreshCw, ShieldAlert, ShieldCheck, Zap } from "lucide-react";
+import { OtpPromptModal } from "../components/OtpPromptModal";
 import {
   connectIndigo,
   connectIndigoNdc,
   ConnectorPublic,
+  getIndiGoGuardStatus,
+  IndiGoGuardSnapshot,
+  inspectIndiGoManageBooking,
   listConnectors,
   listNdcConnections,
   NdcConnectionPublic,
+  OtpChallenge,
+  resetIndiGoCooldown,
   syncNdcPnrs,
-  verifyIndigoOtp,
 } from "../lib/api";
 
 function formatStatusLabel(status?: string): string {
@@ -45,8 +50,7 @@ export function ConnectorsPage() {
 
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
   const [editingRole, setEditingRole] = useState<"main_pnr" | "search_pricing" | null>(null);
-  const [otpRole, setOtpRole] = useState<"main_pnr" | "search_pricing" | null>(null);
-  const [otpCode, setOtpCode] = useState("");
+  const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
   const [loginId, setLoginId] = useState("");
   const [password, setPassword] = useState("");
   const [otpEmail, setOtpEmail] = useState("");
@@ -56,11 +60,21 @@ export function ConnectorsPage() {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  const [guardSnap, setGuardSnap] = useState<IndiGoGuardSnapshot | null>(null);
+  const [guardBusy, setGuardBusy] = useState(false);
+  const [mbPnr, setMbPnr] = useState("");
+  const [mbLastName, setMbLastName] = useState("");
+
   async function refresh() {
     try {
-      const [ndc, portal] = await Promise.all([listNdcConnections(), listConnectors()]);
+      const [ndc, portal, guard] = await Promise.all([
+        listNdcConnections(),
+        listConnectors(),
+        getIndiGoGuardStatus(),
+      ]);
       setNdcList(ndc);
       setConnectors(portal);
+      setGuardSnap(guard);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load suppliers");
     }
@@ -83,7 +97,7 @@ export function ConnectorsPage() {
     setApiKey("");
     setShowNdcForm(true);
     setEditingRole(null);
-    setOtpRole(null);
+    setOtpChallenge(null);
     setError(null);
     setNotice(null);
   }
@@ -141,7 +155,7 @@ export function ConnectorsPage() {
     setImapAppPassword("");
     setEditingRole(role);
     setShowNdcForm(false);
-    setOtpRole(null);
+    setOtpChallenge(null);
     setError(null);
     setNotice(null);
   }
@@ -170,35 +184,18 @@ export function ConnectorsPage() {
             : "Connected to IndiGo portal."
         );
       } else if (updated.status === "awaiting_otp") {
-        setOtpRole(editingRole);
-        setOtpCode("");
+        setOtpChallenge({
+          account_role: editingRole,
+          otp_email_id: updated.otp_email_id,
+          login_id: updated.login_id,
+          message: `OTP sent to ${updated.otp_email_id}`,
+        });
       } else if (updated.status === "error" && updated.last_error) {
         setError(updated.last_error);
       }
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Connection failed");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleOtpSubmit(e: FormEvent) {
-    e.preventDefault();
-    if (!otpRole) return;
-    setSaving(true);
-    setError(null);
-    try {
-      await verifyIndigoOtp({
-        account_role: otpRole,
-        otp_code: otpCode.trim(),
-      });
-      setOtpRole(null);
-      setOtpCode("");
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "OTP verification failed");
-      await refresh();
     } finally {
       setSaving(false);
     }
@@ -247,6 +244,181 @@ export function ConnectorsPage() {
           {error}
         </div>
       )}
+
+      {/* Server-Side Web Relay: Isolated Chromium & Anti-Block Guard */}
+      <div className="rounded-2xl border border-emerald-200/90 bg-emerald-50/30 p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white">
+              <Globe className="h-5 w-5" />
+            </span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-base font-bold text-slate-900">
+                  IndiGo Isolated Web Session &amp; Anti-Block Guard
+                </h3>
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+                  Max 1 Concurrent · 8/min · 60/hr · 6 Whitelisted Origins
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-slate-600">
+                Runs directly on the deployed server inside isolated persistent Chromium contexts (
+                <code>{guardSnap?.session_partition ?? "persist:b2c-indigo"}</code>) with stealth
+                fetch/XHR response relay, cooldown jitter, 403/429 circuit breaker, and manual web
+                OTP modal handling.
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+              guardSnap?.circuit_breaker.state === "open"
+                ? "bg-red-100 text-red-700"
+                : guardSnap?.status === "connected"
+                  ? "bg-emerald-100 text-emerald-800"
+                  : guardSnap?.status === "awaiting_otp"
+                    ? "bg-amber-100 text-amber-800"
+                    : "bg-slate-200/70 text-slate-600"
+            }`}
+          >
+            {guardSnap?.circuit_breaker.state === "open"
+              ? guardSnap.circuit_breaker.status_label
+              : (guardSnap?.status ?? "idle")}
+          </span>
+        </div>
+
+        <div className="mt-4 space-y-3">
+          {guardSnap && (
+            <div className="grid gap-2 rounded-xl border border-slate-200/80 bg-white p-3.5 text-xs text-slate-700 sm:grid-cols-4">
+              <div>
+                Queue: <strong>{guardSnap.rate_limiter.queued_live}</strong> live /{" "}
+                <strong>{guardSnap.rate_limiter.queued_background}</strong> bg
+              </div>
+              <div>
+                Quota:{" "}
+                <strong>
+                  {guardSnap.rate_limiter.requests_last_minute}/
+                  {guardSnap.rate_limiter.max_per_minute}
+                </strong>{" "}
+                min ·{" "}
+                <strong>
+                  {guardSnap.rate_limiter.requests_last_hour}/{guardSnap.rate_limiter.max_per_hour}
+                </strong>{" "}
+                hr
+              </div>
+              <div>
+                Breaker:{" "}
+                <strong
+                  className={
+                    guardSnap.circuit_breaker.state === "open"
+                      ? "text-red-600"
+                      : "text-emerald-700"
+                  }
+                >
+                  {guardSnap.circuit_breaker.state}
+                </strong>
+                {guardSnap.circuit_breaker.remaining_cooldown_ms > 0
+                  ? ` (${Math.ceil(guardSnap.circuit_breaker.remaining_cooldown_ms / 60000)}m)`
+                  : ""}
+              </div>
+              <div>
+                Captured APIs: <strong>{guardSnap.recent_captured_count}</strong>
+              </div>
+              {guardSnap.status_message && (
+                <div className="text-slate-600 sm:col-span-4">{guardSnap.status_message}</div>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={guardBusy}
+              onClick={async () => {
+                setGuardBusy(true);
+                setError(null);
+                try {
+                  const snap = await getIndiGoGuardStatus();
+                  setGuardSnap(snap);
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : "Failed to refresh guard status");
+                } finally {
+                  setGuardBusy(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${guardBusy ? "animate-spin" : ""}`} />
+              Refresh Guard Status
+            </button>
+
+            {guardSnap?.circuit_breaker.state === "open" && (
+              <button
+                type="button"
+                disabled={guardBusy}
+                onClick={async () => {
+                  setGuardBusy(true);
+                  setError(null);
+                  try {
+                    const snap = await resetIndiGoCooldown();
+                    setGuardSnap(snap);
+                    setNotice("Circuit breaker cooldown cleared.");
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : "Failed to reset cooldown");
+                  } finally {
+                    setGuardBusy(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                Reset Cooldown
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <input
+              value={mbPnr}
+              onChange={(e) => setMbPnr(e.target.value)}
+              placeholder="PNR (e.g. Q7C9KL)"
+              className="w-36 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs focus:border-[#5B4CE4] focus:outline-none"
+            />
+            <input
+              value={mbLastName}
+              onChange={(e) => setMbLastName(e.target.value)}
+              placeholder="Surname / Email"
+              className="w-44 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs focus:border-[#5B4CE4] focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={guardBusy || !mbPnr.trim() || !mbLastName.trim()}
+              onClick={async () => {
+                setGuardBusy(true);
+                setError(null);
+                setNotice(null);
+                try {
+                  const res = await inspectIndiGoManageBooking({
+                    pnr: mbPnr.trim(),
+                    last_name: mbLastName.trim(),
+                  });
+                  setGuardSnap(res.guard);
+                  setNotice(
+                    `Checked ${res.result.pnr} via Edit-Booking (${res.result.captured_events.length} recent API events).`
+                  );
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : "Manage Booking check failed");
+                } finally {
+                  setGuardBusy(false);
+                }
+              }}
+              className="rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+            >
+              Inspect Edit-Booking
+            </button>
+          </div>
+        </div>
+      </div>
 
       {/* Primary: IndiGo NDC Developer Portal API */}
       <div className="rounded-2xl border border-indigo-200/90 bg-indigo-50/30 p-5">
@@ -492,8 +664,12 @@ export function ConnectorsPage() {
                     <button
                       type="button"
                       onClick={() => {
-                        setOtpRole(role);
-                        setOtpCode("");
+                        setOtpChallenge({
+                          account_role: role,
+                          otp_email_id: conn.otp_email_id,
+                          login_id: conn.login_id,
+                          message: `Enter OTP sent to ${conn.otp_email_id}`,
+                        });
                         setEditingRole(null);
                         setShowNdcForm(false);
                         setError(null);
@@ -509,52 +685,6 @@ export function ConnectorsPage() {
           })}
         </div>
       </div>
-
-      {otpRole && (
-        <form
-          onSubmit={handleOtpSubmit}
-          className="space-y-4 rounded-2xl border border-emerald-200 bg-emerald-50/40 p-5"
-        >
-          <div>
-            <h3 className="text-sm font-bold text-slate-900">
-              Enter OTP for{" "}
-              {otpRole === "main_pnr"
-                ? "Agent Portal Booking Fallback"
-                : "Agent Portal Search Fallback"}
-            </h3>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Enter the OTP received at your registered email, or forward OTP emails automatically to
-              complete fallback verification.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-end gap-3">
-            <label className="text-xs font-semibold text-slate-600">
-              OTP Code
-              <input
-                required
-                value={otpCode}
-                onChange={(e) => setOtpCode(e.target.value)}
-                placeholder="6-digit OTP"
-                className="mt-1 block w-48 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-            <button
-              type="submit"
-              disabled={saving}
-              className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
-            >
-              {saving ? "Verifying..." : "Verify & Connect"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setOtpRole(null)}
-              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Cancel
-            </button>
-          </div>
-        </form>
-      )}
 
       {editingRole && (
         <form
@@ -609,7 +739,7 @@ export function ConnectorsPage() {
                 className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
               />
               <span className="mt-1 block text-[11px] font-normal text-slate-400">
-                Enables automatic Gmail OTP capture whenever IndiGo session expires (~15–30 min).
+                Optional: leaves manual web OTP dialog active unless configured.
               </span>
             </label>
           </div>
@@ -631,6 +761,17 @@ export function ConnectorsPage() {
           </div>
         </form>
       )}
+
+      <OtpPromptModal
+        challenge={otpChallenge}
+        timeoutSeconds={guardSnap?.otp_timeout_seconds ?? 180}
+        onClose={() => setOtpChallenge(null)}
+        onVerified={async () => {
+          setOtpChallenge(null);
+          setNotice("OTP verified and IndiGo portal session connected.");
+          await refresh();
+        }}
+      />
     </div>
   );
 }

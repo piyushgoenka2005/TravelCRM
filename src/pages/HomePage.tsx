@@ -118,7 +118,7 @@ export function HomePage() {
           </button>
           <button
             type="button"
-            onClick={() => navigate("/price-watch")}
+            onClick={() => navigate("/bookings/price-watch")}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
             <Activity className="h-3.5 w-3.5 text-[#5B4CE4]" />
@@ -196,7 +196,7 @@ export function HomePage() {
 
                   <button
                     type="button"
-                    onClick={() => navigate("/price-watch")}
+                    onClick={() => navigate("/bookings/price-watch")}
                     className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
                     View Alert
@@ -276,7 +276,7 @@ export function HomePage() {
 
             <button
               type="button"
-              onClick={() => navigate("/price-watch")}
+              onClick={() => navigate("/bookings/price-watch")}
               className="flex flex-col items-center justify-center gap-2 rounded-xl border border-slate-200/80 bg-white p-4 text-center transition hover:border-emerald-200 hover:bg-emerald-50/40"
             >
               <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">

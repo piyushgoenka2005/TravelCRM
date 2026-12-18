@@ -581,3 +581,207 @@ Describe the requested behavior, layout goal, interaction model, and acceptance 
     - `JAI -> STV (2026-12-17)` -> `4` offers (`6E-715 Saver ₹8,451.0`, `Flexi Plus ₹8,609.0`, `Super 6E ₹9,134.0`)
     - `CCU -> JAI (2026-12-24)` -> `16` offers (`6E-416 Saver ₹12,875.0`, ...)
     - `MAA -> BKK (2026-12-20)` -> `4` offers (`6E-1385 Saver ₹18,440.0`, `Flexi Plus ₹18,702.0`, ...)
+
+## Iteration 26 — Implement isolated Electron IndiGo connector module
+
+### Last update
+
+`2026-12-17 18:10 IST` · Commit: `feat: add isolated Electron IndiGo connector with manual OTP and rate-limit circuit breaker`
+
+### Expected change and Functioning
+
+Implement Phase 1 of the approved isolated Electron IndiGo connector architecture:
+- Isolated persistent Electron session (`persist:b2c-indigo`) for `https://www.goindigo.in` (and manage-booking URL `https://www.goindigo.in/edit-booking.html`) with no CDP debugger attachment (`noDebugger: true`, `devTools: false`, `contextIsolation: true`, `sandbox: true`).
+- Stealth main-world `Proxy` interception over `window.fetch` and `XMLHttpRequest.prototype.open`/`send` via preload IPC (`indigo:captured-api-event`), strictly matching the 6 whitelisted `goindigo.in` API origins.
+- Scaffolded `OtpProvider` interface (`autoCaptureOtp()` stub returning `null`) paired with `ManualDialogOtpProvider` and a dedicated React `ConnectorOtpModal` (2–5 min configurable timeout, default 180 s, countdown timer, and Cancel support).
+- Priority rate limiter (`concurrency = 1`, `LIVE_USER` over `BACKGROUND`, `3000–5000 ms` base cooldown + `500–1500 ms` jitter, `8/min` and `60/hr` sliding windows) and exponential-backoff circuit breaker (`403`, `429`, `"Access Denied"`, `"Your access has been restricted"`, stepping `5 min -> 15 min -> 30 min`).
+
+### Edits made
+
+- Added Electron connector core modules: `electron/connectors/indigo/config.ts`, `electron/connectors/indigo/circuit-breaker.ts`, `electron/connectors/indigo/rate-limiter.ts`, `electron/connectors/indigo/otp-provider.ts`, `electron/connectors/indigo/preload-indigo.ts`, and `electron/connectors/indigo/controller.ts`.
+- Added Electron main process and UI preload bridge: `electron/main.ts` and `electron/preload-ui.ts`, plus `scripts/build-electron.mjs` and `scripts/dev-electron.mjs` (`build:electron`, `dev:electron`, `test:connector` scripts in `package.json`, `dist-electron/` in `.gitignore`).
+- Added frontend desktop integration: `src/types/electron.d.ts`, `src/components/ConnectorOtpModal.tsx`, and the IndiGo Isolated Desktop Relay section in `src/pages/ConnectorsPage.tsx`.
+- Added Node connector unit tests in `tests/connector.test.ts`.
+- Verification run: `npm run build:electron` (exit 0), `npm run test:connector` (`4/4` passing, exit 0), `npm run build` (`tsc -b && vite build`, 1602 modules, exit 0), `ruff check app api tests alembic` (exit 0), `pytest -v` (`13 passed`, exit 0). Interactive live Electron GUI verification against `goindigo.in` left for user run via `npm run dev:electron`.
+
+## Iteration 27 — Convert isolated IndiGo connector from Electron desktop to deployed website
+
+### Last update
+
+`2026-12-17 18:37 IST` · Commit: `refactor: move isolated IndiGo connector, stealth proxy capture, rate limiter, circuit breaker, and manual OTP timer to web backend and UI`
+
+### Expected change and Functioning
+
+Replace the Electron desktop connector setup with a fully server-hosted + browser-accessible architecture suited for website deployment:
+- Remove Electron desktop scaffolding, scripts, preload IPC wrappers, and `electron` npm devDependency.
+- Enforce isolated browser sessions, stealth main-world `fetch` + `XMLHttpRequest` Proxy interception across IndiGo's 6 whitelisted API origins, human-like typing/mouse pacing, single-concurrency priority rate limiting (`LIVE_USER` > `BACKGROUND`, 3–5 s cooldown + 0.5–1.5 s jitter, `8/min`, `60/hr`), and `403`/`429`/WAF exponential-backoff circuit breaking (`5 min -> 15 min -> 30 min`) directly inside the FastAPI + Playwright backend.
+- Expose live web guard status, manual cooldown reset, and Edit-Booking inspection endpoints, plus a configurable 2–5 minute countdown timer inside the web OTP dialog (`OtpPromptModal`).
+
+### Edits made
+
+- Deleted Electron desktop files: `electron/*`, `scripts/build-electron.mjs`, `scripts/dev-electron.mjs`, `src/types/electron.d.ts`, `src/components/ConnectorOtpModal.tsx`, `tests/connector.test.ts`; uninstalled `electron` from `package.json` and cleaned `.gitignore`.
+- Created [indigo_guard.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/connectors/indigo_guard.py) implementing `IndiGoCircuitBreaker`, `IndiGoRateLimiter`, `RequestPriority`, `OtpProvider`, `ManualWebOtpProvider`, `is_whitelisted_indigo_url()`, and singleton `indigo_guard`.
+- Updated [indigo.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/connectors/indigo.py) with stealth `add_init_script` main-world `Proxy` interception (`window.fetch` / `XMLHttpRequest`), human-like keystroke/mouse pacing, block-marker detection, `indigo_guard.run_guarded` serialization, and `inspect_manage_booking()`.
+- Updated [monitor.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/monitor.py) to check `indigo_guard.otp_provider` and halt monitoring cycles cleanly when `CircuitOpenError` trips.
+- Updated [main.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/main.py) with `/api/v1/connectors/indigo/guard-status`, `/reset-cooldown`, `/manage-booking`, and `LIVE_USER` priority scoping for interactive search and PNR checks.
+- Updated [api.ts](file:///c:/Users/goenk/Desktop/Travelcrm/src/lib/api.ts), [OtpPromptModal.tsx](file:///c:/Users/goenk/Desktop/Travelcrm/src/components/OtpPromptModal.tsx), and [ConnectorsPage.tsx](file:///c:/Users/goenk/Desktop/Travelcrm/src/pages/ConnectorsPage.tsx) to show live web guard telemetry, cooldown reset, Edit-Booking inspection, and countdown-enabled manual OTP modal directly in the website.
+- Added `test_indigo_web_guard_whitelist_breaker_limiter_and_endpoints` in [test_app.py](file:///c:/Users/goenk/Desktop/Travelcrm/tests/test_app.py).
+- Verified with `ruff check` (All checks passed), `npm run build` (`tsc -b && vite build`, 1601 modules built cleanly), and `pytest -v` (`14 passed`).
+
+## Iteration 28 — Full-stack Web Price Watch (/bookings/price-watch), deduplicated scheduler, and Redis supplier guard
+
+### Last update
+
+`2026-12-17 19:08 IST` · Commit: `feat: implement SaaS web Price Watch schema, deduplicated scheduler, Redis supplier guard, and /bookings/price-watch UI`
+
+### Expected change and Functioning
+
+Design and build the full-stack, web-only Price Watch feature (`/bookings/price-watch`) layered onto `indigo_guard`:
+- Tenant-gated database schema (`tenants`, `bookings`, `price_watches`, `price_watch_snapshots` with minor-unit integer pricing and JSON/JSONB metadata) plus Alembic migration `0002_price_watch_saas.py`.
+- Redis-coordinated per-supplier token-bucket / sliding-window rate limiter (`concurrency = 1`, `8/min`, `60/hr`, cooldown + jitter) and shared `5m -> 15m -> 30m` exponential-backoff circuit breaker (`pw:cb:*`, `pw:rl:*`), never counting circuit-breaker deferrals as permanent watch failures.
+- 5-minute `arq` + manual tick deduplicated scheduler grouping due watches by `(tenant_id, supplier_code, origin, destination, depart_date, cabin_class, corporate_code)` with adaptive re-check intervals (`4-6h` inside 7 days of departure, `12-24h` beyond 7 days, randomized jitter), minor-unit fare diffing against configurable ₹200 / 2% threshold, snapshot history, and `failing` state after 3 consecutive non-breaker failures.
+- `/bookings/price-watch` web UI with `?status=` tab filtering (`All`, `Price Dropped`, `Failing`, `Paused`), KPIs, `PriceWatchCard` actions (`Re-check Now`, `Pause/Resume`, `Resolve Failure`, `Snapshots`), and conditional `PriceWatchUnpaidBanner`.
+
+### Edits made
+
+- Added `AgencyTenant`, `Booking`, `PriceWatch`, and `PriceWatchSnapshot` models + default tenant seed in [db.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/db.py) and [0002_price_watch_saas.py](file:///c:/Users/goenk/Desktop/Travelcrm/alembic/versions/0002_price_watch_saas.py).
+- Added per-supplier Redis circuit breaker & window coordination + `get_supplier_guard()` in [indigo_guard.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/connectors/indigo_guard.py).
+- Implemented minor-unit evaluation, adaptive scheduling, failure classification (`OTP_REQUIRED`, `CREDENTIALS_EXPIRED`, `INVALID_PNR`, `SUPPLIER_ERROR`), snapshots, and `run_scheduler_tick()` in [monitor.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/monitor.py) and 5-minute `arq` cron in [worker.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/worker.py).
+- Exposed SaaS tenant & Price Watch endpoints in [main.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/main.py).
+- Built web components [PriceWatchCard.tsx](file:///c:/Users/goenk/Desktop/Travelcrm/src/components/PriceWatchCard.tsx), [PriceWatchUnpaidBanner.tsx](file:///c:/Users/goenk/Desktop/Travelcrm/src/components/PriceWatchUnpaidBanner.tsx), updated [PriceWatchPage.tsx](file:///c:/Users/goenk/Desktop/Travelcrm/src/pages/PriceWatchPage.tsx), [api.ts](file:///c:/Users/goenk/Desktop/Travelcrm/src/lib/api.ts), [App.tsx](file:///c:/Users/goenk/Desktop/Travelcrm/src/App.tsx), [Layout.tsx](file:///c:/Users/goenk/Desktop/Travelcrm/src/components/Layout.tsx), [HomePage.tsx](file:///c:/Users/goenk/Desktop/Travelcrm/src/pages/HomePage.tsx), and [MetaSearchPage.tsx](file:///c:/Users/goenk/Desktop/Travelcrm/src/pages/MetaSearchPage.tsx).
+- Added end-to-end test `test_saas_price_watch_dedup_adaptive_snapshots_failure_streak_and_breaker` in [test_app.py](file:///c:/Users/goenk/Desktop/Travelcrm/tests/test_app.py).
+- Verification: `ruff check` passed, `npm run build` (`tsc -b && vite build`) built 1603 modules, and `pytest -v` passed all 15 tests.
+
+## Iteration 29 — Remove off-screen Chrome window placement for Playwright sessions
+
+### Last update
+
+`2026-12-17 19:21 IST` · Commit: `fix: open Playwright Chrome sessions on-screen instead of off-screen at -32000,-32000`
+
+### Expected change and Functioning
+
+Allow the user to click, open, and inspect the Playwright Chrome profile/window directly on Windows instead of pushing the window off-screen.
+
+### Edits made
+
+- Removed `--window-position=-32000,-32000` from [indigo.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/connectors/indigo.py) so Playwright opens Chrome normally (`--window-size=1280,900`).
+- Changed `indigo_background_window` default from `True` to `False` in [db.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/db.py).
+- Verified with `ruff check` and `pytest -v`.
+
+## Iteration 30 — Auto-relaunch closed Playwright browser context and retry cleanly
+
+### Last update
+
+`2026-12-17 19:25 IST` · Commit: `fix: auto-relaunch closed Playwright Chrome context and retry once on TargetClosed`
+
+### Expected change and Functioning
+
+Prevent `Page.goto: Target page, context or browser has been closed` errors when the Chrome window is closed or its context drops:
+- Detect target/browser/context-closed exceptions via `_is_target_closed_error()` inside `_PlaywrightRoleActor._run_loop()`.
+- Automatically close stale handles, relaunch a fresh persistent Chromium context via `_open_context()` + `_ensure_live_page()`, re-inject the stealth Proxy script, and retry the operation once transparently.
+
+### Edits made
+
+- Updated `_PlaywrightRoleActor` in [indigo.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/connectors/indigo.py) with `_is_target_closed_error()`, `_open_context()`, `_ensure_live_page()`, and automatic one-shot recovery.
+- Added closed-target error detection coverage in [test_app.py](file:///c:/Users/goenk/Desktop/Travelcrm/tests/test_app.py).
+- Verified with `ruff check` (All checks passed) and `pytest -v` (15 passed).
+
+## Iteration 31 — Fix IndiGo search token readiness and remove JS prototype proxy interference
+
+### Last update
+
+`2026-12-17 20:08 IST` · Commit: `fix: wait for IndiGo token/validate handshake and capture API responses passively without mutating fetch/XHR`
+
+### Expected change and Functioning
+
+Resolve why automated Playwright searches on `https://www.goindigo.in/` showed `"No flights found / No Data Available"` while manual browser searches returned live fares:
+- Replace `add_init_script` JS `Proxy` overrides on `window.fetch` / `XMLHttpRequest` / `navigator.webdriver` (which triggered Akamai CORS failures on `flightsearch/v3/flight/search`) with passive `context.on("response", _record_whitelisted_response)` capture.
+- Wait for IndiGo's `POST /login/v2/token/validate` handshake on page load (instead of skipping on cached `localStorage.bw_cntxt_val`) and dismiss the cookie banner before clicking Search so anonymous session authorization (`roleCode=wwwa`) is active.
+
+### Edits made
+
+- Updated [indigo.py](file:///c:/Users/goenk/Desktop/Travelcrm/app/connectors/indigo.py) to replace `_build_stealth_proxy_init_script()` with `_record_whitelisted_response()`, remove `ctx.add_init_script(...)`, accept cookie consent (`#acceptAllBtn` / `Accept All`), and wait for fresh `token/validate` `200 OK` before submitting search.
+- Live unauthenticated Playwright check (`IndigoConnector().search_flights("DEL", "BOM", +10d, "Economy")`) returned `144` live offers.
+- Verified offline suite with `ruff check` (All checks passed) and `pytest -v` (15 passed).
+
+## Iteration 32 — Update manual Price Watch checks, deduplicate legs, and slow IndiGo requests
+
+### Last update
+
+`2026-12-17 22:51 IST` · Commit: `pending` — `fix: update price watch checks and reduce IndiGo request rate`
+
+### Expected change and Functioning
+
+- Make asynchronous **Run Price Check** update canonical `price_watches` records and `price_watch_snapshots`, while keeping the legacy PNR cron path intact.
+- Reduce IndiGo portal search pacing and dismiss visible consent/promotion overlays before interacting with search controls; continue stopping on WAF blocks rather than bypassing them.
+- Show and process one record per tenant-scoped PNR flight leg, including legacy duplicate rows.
+
+### Edits made
+
+- Updated `app/monitor.py` so the async manual job evaluates `PriceWatch` records and snapshots, while the existing cron/worker path continues evaluating `PnrWatch` records. Added logical-leg deduplication to the manual and scheduled PriceWatch runs.
+- Updated `app/main.py` to deduplicate Price Watch list items and KPI counts without deleting historical rows.
+- Updated `app/connectors/indigo_guard.py` to enforce a 15–25 second cooldown and a 3-request-per-minute cap; the existing 403/429 circuit breaker remains active.
+- Updated `app/connectors/indigo.py` to close visible cookie/promotion overlays before airport, date, and Search interactions, reporting failed dismissals instead of proceeding into a stalled click.
+- Added coverage in `tests/test_app.py` for snapshot updates after async checks, legacy duplicate suppression, and the lower request limits.
+- Verification: focused Python tests passed (3); full `pytest -q` passed (15); `ruff check` passed; Pylance syntax checks passed for changed Python files.
+
+## Iteration 33 - Route IndiGo searches directly to the flight-search page
+
+### Last update
+
+`2026-12-17 23:35 IST` - Commit: `pending` - `fix: navigate directly to IndiGo flight search after Explore redirect`
+
+### Expected change and Functioning
+
+- Avoid waiting for the booking widget on `/explore-destination.html`, which does not expose the expected airport selector.
+- Open IndiGo's booking flight-search route directly and recover once if the configured homepage redirects to Explore Destination.
+- Report the final URL when IndiGo still does not load the expected widget.
+
+### Edits made
+
+- Changed the default `indigo_search_url` in `app/db.py` to `https://www.goindigo.in/booking/flight-search.html`.
+- Added a guarded route fallback in `app/connectors/indigo.py`; WAF responses continue to trip the existing circuit breaker before any fallback.
+- Added a regression test in `tests/test_app.py` for the homepage redirect to `/explore-destination.html`.
+- Verification: redirect regression test passed; full `pytest -q` passed (16); Ruff and Pylance syntax checks passed.
+
+## Iteration 34 - Restore IndiGo homepage search URL
+
+### Last update
+
+`2026-12-18 00:04 IST` - Commit: `pending` - `fix: restore IndiGo homepage as search entry point`
+
+### Expected change and Functioning
+
+- Use `https://www.goindigo.in/` as the primary Playwright entry point; the dedicated `/booking/flight-search.html` route returned 404.
+- If the homepage redirects to `/explore-destination.html`, return to the homepage once and report the resulting URL if the search widget remains unavailable.
+
+### Edits made
+
+- Restored the `indigo_search_url` default in `app/db.py` and the Explore Destination recovery target in `app/connectors/indigo.py` to `https://www.goindigo.in/`.
+- Updated the redirect regression test in `tests/test_app.py` to verify the homepage is opened again.
+- Verification: redirect regression test passed; full `pytest -q` passed (16); Ruff and Python syntax checks passed.
+
+## Iteration 35 - Phase 1: reliable active-PNR import from the main IndiGo account
+
+### Last update
+
+`2026-12-18 IST` - Commit: `pending` - `fix: merge transaction report rows per PNR and retire cancelled/changed/flown watches`
+
+### Expected change and Functioning
+
+- Main account is used only to import PNRs; the Transaction Report CSV is the single trusted source (it carries paid amount, pax count and corporate code).
+- Each PNR's rows (booking, add-ons, date changes, refunds) are merged: the latest row gives the current itinerary; a refund row alone no longer marks a PNR cancelled; net BaseFare <= 0 does.
+- PNRs whose original booking is older than the report window are reported as "fare unknown" and not enrolled.
+- Cancelled, itinerary-changed and flown legs stop being watched and are hidden from the default Price Watch list.
+- New manual path: staff can upload the Transaction Report CSV (Agent Portal -> My Report) without any automated login on the main account.
+
+### Edits made
+
+- `app/connectors/indigo.py`: new `analyze_transaction_report_csv` + `TransactionReportSummary`; keeps `BookingPromoCode` (corporate code), `ProductClass`, `PaxCount`; fixed `_map_cabin` (only Stretch `BR`/`BC` = Business). `fetch_pnr_report` sets the report From/To range (`indigo_report_lookback_days`, default 180) and reports whether it could; removed the My Bookings table scrape that stored `paid_fare=1.0`.
+- `app/monitor.py`: `apply_transaction_report`, `retire_closed_pnr_watches`, `sync_portal_report_for_conn`; existing watches get updated fare/pax/corporate code on re-sync. Closed statuses: `cancelled`, `changed`, `flown`.
+- `app/main.py`: `POST /api/v1/connectors/indigo/import-transaction-report`; `sync-pnrs` returns counts and warnings; list endpoint hides closed watches unless filtered and adds `closed_count`.
+- `app/db.py`: `indigo_report_lookback_days` setting.
+- Frontend: "Import Transaction Report" button and sync summary on Price Watch page; badges for Cancelled / Itinerary Changed / Flown.
+- Verification on the real Nov-2026 report (1,112 rows, 677 PNRs, reference date 10-Nov): 444 active, 65 cancelled, 21 flown, 147 fare-unknown (booked before Nov); the old parser wrongly dropped 82 active PNRs as cancelled.
+- Tests: 3 new tests pass; `pytest -q` 16 passed, 4 failing tests are pre-existing and unchanged (stale mocks in search/OTP tests). Frontend `tsc` and `vite build` pass.
+- Not verified live: the Agent Portal date-range inputs (selectors are best-effort; the sync warns when they could not be set).

@@ -1,0 +1,208 @@
+import { AlertCircle, CheckCircle2, History, Pause, Play, RefreshCw, Trash2, TrendingDown } from "lucide-react";
+import { formatMinorCurrency, SaaSPriceWatchItem } from "../lib/api";
+
+interface PriceWatchCardProps {
+  watch: SaaSPriceWatchItem;
+  busy?: boolean;
+  onRecheck: (watchId: string) => void;
+  onTogglePause: (watch: SaaSPriceWatchItem) => void;
+  onResolveFailure: (watch: SaaSPriceWatchItem) => void;
+  onViewSnapshots: (watch: SaaSPriceWatchItem) => void;
+  onDelete: (watchId: string) => void;
+}
+
+function formatIstShort(iso?: string | null): string {
+  if (!iso) return "Never";
+  try {
+    return (
+      new Date(iso).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      }) + " IST"
+    );
+  } catch {
+    return iso;
+  }
+}
+
+export function PriceWatchCard({
+  watch,
+  busy = false,
+  onRecheck,
+  onTogglePause,
+  onResolveFailure,
+  onViewSnapshots,
+  onDelete,
+}: PriceWatchCardProps) {
+  const hasSavings = watch.price_delta != null && watch.price_delta > 0;
+  const isDropped = watch.status === "price_dropped";
+  const isFailing = watch.status === "failing";
+  const isPaused = watch.status === "paused";
+
+  const statusBadge = isDropped
+    ? { label: "Price Dropped", cls: "bg-emerald-100 text-emerald-800" }
+    : isFailing
+      ? { label: "Failing", cls: "bg-red-100 text-red-700" }
+      : isPaused
+        ? { label: "Paused", cls: "bg-slate-200 text-slate-600" }
+        : watch.status === "cancelled"
+          ? { label: "Cancelled", cls: "bg-slate-200 text-slate-600" }
+          : watch.status === "changed"
+            ? { label: "Itinerary Changed", cls: "bg-amber-100 text-amber-800" }
+            : watch.status === "flown"
+              ? { label: "Flown", cls: "bg-slate-100 text-slate-500" }
+              : { label: "Active", cls: "bg-indigo-50 text-[#5B4CE4]" };
+
+  return (
+    <div
+      className={`flex flex-col justify-between rounded-2xl border bg-white p-4 shadow-xs transition ${
+        isDropped
+          ? "border-emerald-200/90 ring-1 ring-emerald-100"
+          : isFailing
+            ? "border-red-200/90"
+            : "border-slate-200/90"
+      }`}
+    >
+      <div className="space-y-3">
+        {/* Card Header: PNR, Booking Ref, Supplier & Status */}
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-sm font-bold text-slate-900">{watch.pnr}</span>
+              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                {watch.booking_ref}
+              </span>
+              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 uppercase">
+                {watch.supplier_code}
+              </span>
+              {watch.is_corporate && (
+                <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-[#5B4CE4]">
+                  {watch.corporate_code || "CORP"}
+                </span>
+              )}
+            </div>
+            <div className="mt-1 text-xs font-medium text-slate-700">
+              {watch.flight_number ? `${watch.flight_number} · ` : ""}
+              {watch.origin} → {watch.destination} · {watch.cabin_class}
+            </div>
+            <div className="text-[11px] text-slate-400">
+              Departs {watch.depart_at.slice(0, 10)}
+              {watch.passenger_last_name ? ` · ${watch.passenger_last_name}` : ""}
+            </div>
+          </div>
+
+          <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${statusBadge.cls}`}>
+            {statusBadge.label}
+          </span>
+        </div>
+
+        {/* Fare Comparison Row */}
+        <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-100 bg-slate-50/70 p-3 text-xs">
+          <div>
+            <div className="text-[10px] font-semibold uppercase text-slate-400">Booked</div>
+            <div className="mt-0.5 font-bold text-slate-800">
+              {formatMinorCurrency(watch.booked_amount, watch.currency)}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-semibold uppercase text-slate-400">Current</div>
+            <div
+              className={`mt-0.5 font-bold ${
+                hasSavings ? "text-emerald-700" : "text-slate-700"
+              }`}
+            >
+              {formatMinorCurrency(watch.current_amount, watch.currency)}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-semibold uppercase text-slate-400">Savings</div>
+            {hasSavings ? (
+              <div className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                <TrendingDown className="h-3 w-3" />
+                {formatMinorCurrency(watch.price_delta, watch.currency)}
+              </div>
+            ) : (
+              <div className="mt-0.5 text-slate-400">—</div>
+            )}
+          </div>
+        </div>
+
+        {/* Failure Diagnostics (if failing or consecutive_failures > 0) */}
+        {(isFailing || watch.failure_reason) && (
+          <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50/70 p-2.5 text-[11px] text-red-700">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-bold">
+                {watch.failure_code || "SUPPLIER_ERROR"} ({watch.consecutive_failures}/3 failures)
+              </div>
+              {watch.failure_reason && <div className="truncate">{watch.failure_reason}</div>}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Footer Timestamps & Actions */}
+      <div className="mt-3 space-y-2.5 border-t border-slate-100 pt-3">
+        <div className="flex items-center justify-between text-[11px] text-slate-400">
+          <span>Checked: {formatIstShort(watch.last_checked_at)}</span>
+          <span className="uppercase">{watch.service_type}</span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onRecheck(watch.id)}
+            className="inline-flex items-center gap-1 rounded-lg bg-[#5B4CE4] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} />
+            Re-check Now
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onTogglePause(watch)}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            {isPaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+            {isPaused ? "Resume" : "Pause"}
+          </button>
+
+          {(isFailing || watch.consecutive_failures > 0) && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onResolveFailure(watch)}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
+            >
+              <CheckCircle2 className="h-3 w-3" />
+              Resolve Failure
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onViewSnapshots(watch)}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <History className="h-3 w-3" />
+            Snapshots
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onDelete(watch.id)}
+            aria-label={`Remove watch ${watch.pnr}`}
+            className="ml-auto inline-flex items-center rounded-lg border border-red-200 bg-white p-1.5 text-red-600 hover:bg-red-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
