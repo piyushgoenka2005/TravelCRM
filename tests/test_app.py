@@ -23,14 +23,24 @@ from app.connectors.indigo_guard import (
     IndiGoRateLimiter,
     ManualWebOtpProvider,
     RequestPriority,
+    SearchWindowClosedError,
     clamp_otp_timeout_seconds,
+    get_supplier_guard,
     indigo_guard,
     is_whitelisted_indigo_url,
+    seconds_until_office_hours,
 )
 from app.connectors.indigo_ndc import ndc_connector, request_with_retry
-from app.db import Base, NdcConnection, PriceWatch, encrypt_secret, settings
+from app.db import (
+    Base,
+    NdcConnection,
+    PriceWatch,
+    VendorConnection,
+    encrypt_secret,
+    settings,
+)
 from app.main import app
-from app.monitor import IST_TZ, next_ist_check_slot
+from app.monitor import IST_TZ, fetch_live_offers_for_bucket, next_ist_check_slot
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +59,16 @@ def isolated_test_env(
     monkeypatch.setattr(db_module, "SessionLocal", TestSessionLocal)
     monkeypatch.setattr(settings, "indigo_mode", "fixture")
     monkeypatch.setattr(settings, "ndc_mode", "fixture")
+    # Strict live-search rules are exercised by dedicated tests; relax them elsewhere.
+    monkeypatch.setattr(settings, "indigo_search_requires_login", False)
+    monkeypatch.setattr(settings, "indigo_office_hours_only", False)
+    monkeypatch.setattr(settings, "indigo_background_min_gap_seconds", 0)
+    monkeypatch.setattr(settings, "indigo_background_max_gap_seconds", 0)
+    monkeypatch.setattr(settings, "indigo_capture_search_samples", False)
+    limiter = get_supplier_guard("indigo_6e").rate_limiter
+    limiter._next_allowed_at = 0.0
+    limiter._next_background_at = 0.0
+    limiter._recent_timestamps.clear()
 
     Base.metadata.create_all(bind=test_engine)
     indigo_guard.circuit_breaker.reset_manual()
@@ -139,7 +159,10 @@ def test_health_endpoint() -> None:
         assert resp.json()["status"] == "ok"
 
 
-def test_disconnected_indigo_accounts_allow_unauthenticated_search() -> None:
+def test_disconnected_accounts_block_sync_and_live_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "indigo_search_requires_login", True)
     with TestClient(app) as client:
         sync_resp = client.post("/api/v1/connectors/indigo/sync-pnrs")
         assert sync_resp.status_code == 409
@@ -159,10 +182,9 @@ def test_disconnected_indigo_accounts_allow_unauthenticated_search() -> None:
             },
         )
         assert search_resp.status_code == 200
-        results = search_resp.json()["results"]
-        assert len(results) == 1
-        assert results[0]["flight_number"] == "6E-204"
-        assert results[0]["comparison_status"] == "incomplete"
+        body = search_resp.json()
+        assert body["results"] == []
+        assert "secondary IndiGo search account is not connected" in str(body)
 
 
 def test_indigo_parser_matches_exact_flight_and_marks_multi_pax_incomparable() -> None:
@@ -1150,3 +1172,164 @@ def test_import_transaction_report_enrols_and_retires_watches() -> None:
 
         cancelled = client.get("/api/v1/price-watches", params={"status": "cancelled"}).json()
         assert [w["pnr"] for w in cancelled["items"]] == ["CANC01"]
+
+
+def _add_connection(role: str, *, status: str = "connected") -> None:
+    with db_module.SessionLocal() as db:
+        db.add(
+            VendorConnection(
+                vendor_code="indigo",
+                account_role=role,
+                login_id=f"{role}-agent",
+                encrypted_password=encrypt_secret("not-a-real-password"),
+                otp_email_id=f"{role}@example.test",
+                encrypted_session_data=encrypt_secret('{"cookies": []}'),
+                status=status,
+            )
+        )
+        db.commit()
+
+
+def test_main_booking_account_is_never_used_for_fare_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="secondary search account"):
+        CONNECTORS["indigo"].search_flights(
+            origin="DEL",
+            destination="BOM",
+            travel_date=date.today() + timedelta(days=5),
+            cabin="Economy",
+            account_role="main_pnr",
+        )
+
+    # Only the main account connected: strict live search still refuses to run.
+    monkeypatch.setattr(settings, "indigo_search_requires_login", True)
+    _add_connection("main_pnr")
+    with db_module.SessionLocal() as db, pytest.raises(RuntimeError, match="secondary IndiGo"):
+        fetch_live_offers_for_bucket(
+            db,
+            origin="DEL",
+            destination="BOM",
+            travel_date=date.today() + timedelta(days=5),
+            cabin="Economy",
+        )
+
+
+def test_search_account_used_and_corporate_fares_required(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "indigo_search_requires_login", True)
+    _add_connection("search_pricing")
+    calls: list[dict] = []
+    orig_search = CONNECTORS["indigo"].search_flights
+
+    def _spy(**kwargs):
+        calls.append(dict(kwargs))
+        kwargs.pop("session_data", None)
+        kwargs.pop("account_role", None)
+        return orig_search(**kwargs)
+
+    monkeypatch.setattr(CONNECTORS["indigo"], "search_flights", _spy)
+    travel = date.today() + timedelta(days=5)
+
+    with db_module.SessionLocal() as db:
+        offers = fetch_live_offers_for_bucket(
+            db, origin="DEL", destination="BOM", travel_date=travel, cabin="Economy"
+        )
+        assert offers
+        assert calls[-1]["account_role"] == "search_pricing"
+        assert calls[-1]["session_data"] == '{"cookies": []}'
+
+        # Fixture fares are not corporate: a corporate booking must not be compared to them.
+        with pytest.raises(RuntimeError, match="no corporate fares for code CKDIA"):
+            fetch_live_offers_for_bucket(
+                db,
+                origin="DEL",
+                destination="BOM",
+                travel_date=travel,
+                cabin="Economy",
+                corporate_code="ckdia",
+            )
+
+
+def test_office_hours_window_and_background_spacing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "indigo_office_hours_only", True)
+    monkeypatch.setattr(settings, "indigo_office_start_hour", 9)
+    monkeypatch.setattr(settings, "indigo_office_end_hour", 20)
+    in_hours = datetime(2026, 12, 18, 6, 0, tzinfo=UTC)  # 11:30 IST
+    evening = datetime(2026, 12, 18, 15, 0, tzinfo=UTC)  # 20:30 IST
+    assert seconds_until_office_hours(in_hours) == 0
+    assert seconds_until_office_hours(evening) == int(12.5 * 3600)
+
+    clock = {"t": 1_000_000.0}
+    slept: list[float] = []
+
+    def _sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock["t"] += seconds
+
+    limiter = IndiGoRateLimiter(
+        circuit_breaker=IndiGoCircuitBreaker(supplier_code="test_spacing"),
+        min_cooldown_ms=1000,
+        max_cooldown_ms=1000,
+        jitter_min_ms=0,
+        jitter_max_ms=0,
+        clock=lambda: clock["t"],
+        sleeper=_sleep,
+    )
+    monkeypatch.setattr(settings, "indigo_office_hours_only", False)
+    monkeypatch.setattr(settings, "indigo_background_min_gap_seconds", 200)
+    monkeypatch.setattr(settings, "indigo_background_max_gap_seconds", 200)
+
+    limiter.run(lambda: None, priority=RequestPriority.LIVE_USER)
+    limiter.run(lambda: None, priority=RequestPriority.LIVE_USER)
+    assert sum(slept) == pytest.approx(1.0, abs=0.1)  # live searches: short cooldown only
+
+    slept.clear()
+    assert limiter.background_wait_seconds() == pytest.approx(200, abs=0.1)
+    limiter.run(lambda: None, priority=RequestPriority.BACKGROUND)
+    assert sum(slept) == pytest.approx(200, abs=0.1)  # background waits the 3-5 min gap
+
+    monkeypatch.setattr(settings, "indigo_office_hours_only", True)
+    monkeypatch.setattr(settings, "indigo_office_start_hour", 0)
+    monkeypatch.setattr(settings, "indigo_office_end_hour", 1)
+    if seconds_until_office_hours() > 0:
+        with pytest.raises(SearchWindowClosedError):
+            limiter.run(lambda: None, priority=RequestPriority.BACKGROUND)
+    limiter.run(lambda: None, priority=RequestPriority.LIVE_USER)  # live is never blocked
+
+
+def test_scheduler_tick_runs_one_background_lookup_and_defers_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "indigo_background_min_gap_seconds", 180)
+    monkeypatch.setattr(settings, "indigo_background_max_gap_seconds", 180)
+    guard = get_supplier_guard("indigo_6e")
+    orig_search = CONNECTORS["indigo"].search_flights
+    searched: list[str] = []
+
+    def _guarded_search(**kwargs):
+        searched.append(f"{kwargs['origin']}-{kwargs['destination']}")
+        return guard.run_guarded(lambda: orig_search(**kwargs), apply_pacing=True)
+
+    monkeypatch.setattr(CONNECTORS["indigo"], "search_flights", _guarded_search)
+    today = datetime.now(IST_TZ).date()
+    booked = datetime.combine(today - timedelta(days=3), datetime.min.time()) + timedelta(hours=9)
+    report = _REPORT_HEADER + "".join(
+        [
+            _report_row("TICK01", booked, total=8000, base=6500, promo="",
+                        legs=[("DEL-BOM", "204", today + timedelta(days=9))]),
+            _report_row("TICK02", booked, total=8000, base=6500, promo="",
+                        legs=[("CCU-BLR", "618", today + timedelta(days=11))]),
+        ]
+    )
+    with TestClient(app) as client:
+        imported = client.post(
+            "/api/v1/connectors/indigo/import-transaction-report", json={"csv_text": report}
+        )
+        assert imported.status_code == 200, imported.text
+        tick = client.post("/api/v1/price-watches/scheduler/tick")
+        assert tick.status_code == 200, tick.text
+        body = tick.json()
+        assert len(searched) == 1
+        assert body["deferred_by_pacing"] == 1

@@ -11,10 +11,11 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import IntEnum
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from app.db import settings
 
@@ -130,6 +131,37 @@ class CircuitOpenError(RuntimeError):
         super().__init__(message)
         self.remaining_seconds = remaining_seconds
         self.status_label = status_label
+
+
+class SearchWindowClosedError(CircuitOpenError):
+    """Raised for background searches outside the configured office-hours window.
+
+    Subclasses CircuitOpenError so every caller treats it as a safe deferral, not a failure.
+    """
+
+
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def seconds_until_office_hours(now: datetime | None = None) -> int:
+    """0 when background searches may run now, else seconds until the window opens (IST)."""
+    if not settings.indigo_office_hours_only:
+        return 0
+    start_h = max(0, min(23, int(settings.indigo_office_start_hour)))
+    end_h = max(start_h + 1, min(24, int(settings.indigo_office_end_hour)))
+    local = (now or datetime.now(UTC)).astimezone(_IST)
+    if start_h <= local.hour < end_h:
+        return 0
+    opens = local.replace(hour=start_h, minute=0, second=0, microsecond=0)
+    if local.hour >= end_h:
+        opens += timedelta(days=1)
+    return max(1, int((opens - local).total_seconds()))
+
+
+def _background_gap_seconds() -> float:
+    low = max(0, int(settings.indigo_background_min_gap_seconds))
+    high = max(low, int(settings.indigo_background_max_gap_seconds))
+    return float(random.randint(low, high)) if high > 0 else 0.0
 
 
 class OtpProvider:
@@ -343,6 +375,8 @@ class IndiGoRateLimiter:
         self._seq = itertools.count()
         self._recent_timestamps: deque[float] = deque()
         self._next_allowed_at = 0.0
+        # Extra spacing that only BACKGROUND (price-watch) searches must respect.
+        self._next_background_at = 0.0
 
     def _redis_zset_key(self) -> str:
         return f"pw:rl:{self._breaker.supplier_code}:hits"
@@ -390,8 +424,12 @@ class IndiGoRateLimiter:
                 self._cond.notify_all()
         return cleared
 
-    def _compute_wait_seconds(self, now: float) -> float:
+    def _compute_wait_seconds(
+        self, now: float, priority: RequestPriority = RequestPriority.LIVE_USER
+    ) -> float:
         wait_s = max(0.0, self._next_allowed_at - now)
+        if priority == RequestPriority.BACKGROUND:
+            wait_s = max(wait_s, self._next_background_at - now)
         self._prune(now)
 
         minute_ago = now - 60.0
@@ -411,6 +449,8 @@ class IndiGoRateLimiter:
             base_ms = random.randint(self.min_cooldown_ms, self.max_cooldown_ms)
             jitter_ms = random.randint(self.jitter_min_ms, self.jitter_max_ms)
             self._next_allowed_at = now + (base_ms + jitter_ms) / 1000.0
+            # Any search (live or background) pushes the next background search 3-5 min out.
+            self._next_background_at = now + _background_gap_seconds()
         else:
             self._next_allowed_at = now
 
@@ -435,6 +475,16 @@ class IndiGoRateLimiter:
     ) -> Any:
         """Acquire the exclusive IndiGo execution slot cleanly in priority order."""
         self._breaker.assert_closed()
+        if priority == RequestPriority.BACKGROUND:
+            closed_for = seconds_until_office_hours()
+            if closed_for > 0:
+                raise SearchWindowClosedError(
+                    "Background IndiGo checks only run during office hours "
+                    f"({settings.indigo_office_start_hour:02d}:00-"
+                    f"{settings.indigo_office_end_hour:02d}:00 IST).",
+                    remaining_seconds=closed_for,
+                    status_label="outside_office_hours",
+                )
 
         waiter = _QueuedWaiter(
             priority=int(priority),
@@ -472,7 +522,7 @@ class IndiGoRateLimiter:
                 while True:
                     with self._cond:
                         now = self._clock()
-                        wait_s = self._compute_wait_seconds(now)
+                        wait_s = self._compute_wait_seconds(now, priority)
                     if wait_s <= 0:
                         break
                     self._sleep(min(wait_s, 1.0))
@@ -486,6 +536,13 @@ class IndiGoRateLimiter:
             with self._cond:
                 self._active = False
                 self._cond.notify_all()
+
+    def background_wait_seconds(self) -> float:
+        """Non-blocking: seconds until a BACKGROUND search may start (0 = now)."""
+        with self._cond:
+            if self._active:
+                return 1.0
+            return self._compute_wait_seconds(self._clock(), RequestPriority.BACKGROUND)
 
     def snapshot(self) -> dict[str, Any]:
         with self._cond:

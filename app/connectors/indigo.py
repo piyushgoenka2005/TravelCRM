@@ -869,6 +869,90 @@ class PortalSessionExpiredError(RuntimeError):
     """Raised when an IndiGo Agent Portal browser session has signed out."""
 
 
+_PROMO_INPUT_SELECTORS = [
+    "input[placeholder*='promo' i]",
+    "input[name*='promo' i]",
+    "input[id*='promo' i]",
+    "input[formcontrolname*='promo' i]",
+    "input[placeholder*='corporate code' i]",
+]
+_PROMO_TOGGLE_SELECTORS = [
+    "button:has-text('Promo code')",
+    "a:has-text('Promo code')",
+    "span:has-text('Promo code')",
+    "button:has-text('Add promo')",
+    "label:has-text('Promo')",
+]
+SEARCH_SAMPLE_DIR = PROFILE_ROOT / "search_samples"
+_MAX_SEARCH_SAMPLES = 40
+
+
+def _ensure_search_account_signed_in(page: Any, session_data: str | None) -> None:
+    """Refuse to search logged-out: corporate/agent fares only show to the signed-in agent."""
+    if _is_portal_authenticated(page):
+        return
+    if session_data:
+        _restore_session_storage(page, session_data)
+        page.reload(wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(2500)
+        _assert_page_not_blocked(page)
+        if _is_portal_authenticated(page):
+            return
+    raise PortalSessionExpiredError(
+        "The IndiGo search account (secondary agent ID) is signed out, so corporate fares "
+        "are not visible. Reconnect it on the Suppliers page."
+    )
+
+
+def _apply_promo_code(page: Any, code: str) -> bool:
+    """Type the booking's corporate/promo code into the search form. True if it stuck."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    wanted = code.strip().upper()
+    try:
+        box = _first_visible(page, _PROMO_INPUT_SELECTORS)
+        if box is None:
+            toggle = _first_visible(page, _PROMO_TOGGLE_SELECTORS)
+            if toggle is None:
+                logger.info("IndiGo search form has no promo/corporate code field.")
+                return False
+            _click_control(toggle)
+            page.wait_for_timeout(700)
+            box = _first_visible(page, _PROMO_INPUT_SELECTORS)
+            if box is None:
+                return False
+        _fill_field(box, wanted)
+        apply_btn = _first_visible(page, ["button:has-text('Apply')"])
+        if apply_btn is not None:
+            _click_control(apply_btn)
+            page.wait_for_timeout(900)
+        if _first_visible(page, ["text=/invalid promo/i", "text=/promo code is not valid/i"]):
+            logger.info("IndiGo rejected promo/corporate code %s.", wanted)
+            return False
+        return (box.input_value() or "").strip().upper() == wanted
+    except PlaywrightError as exc:
+        logger.info("Could not apply promo/corporate code %s: %s", wanted, exc)
+        return False
+
+
+def _save_search_sample(
+    payload: dict[str, Any], *, origin: str, destination: str, travel_date: date, promo: str | None
+) -> None:
+    """Keep recent raw fare responses (fares only) so product classes can be verified later."""
+    if not settings.indigo_capture_search_samples:
+        return
+    try:
+        SEARCH_SAMPLE_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+        name = f"{stamp}_{origin}-{destination}_{travel_date.isoformat()}_{promo or 'nopromo'}.json"
+        (SEARCH_SAMPLE_DIR / name).write_text(json.dumps(payload), encoding="utf-8")
+        samples = sorted(SEARCH_SAMPLE_DIR.glob("*.json"))
+        for old in samples[:-_MAX_SEARCH_SAMPLES]:
+            old.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("Search sample not saved: %s", exc)
+
+
 def _parse_flight_search_json(
     payload: dict[str, Any],
     *,
@@ -1236,6 +1320,11 @@ class IndigoConnector(BaseAirlineConnector):
         flight_number: str | None = None,
         passenger_count: int = 1,
     ) -> list[FlightOffer]:
+        if account_role != "search_pricing":
+            raise ValueError(
+                "Fare searches must use the secondary search account; the main booking "
+                "account is never used for searching."
+            )
         if not 1 <= passenger_count <= 9:
             raise ValueError("IndiGo public search supports between 1 and 9 passengers.")
         if settings.indigo_mode == "fixture":
@@ -1302,12 +1391,15 @@ class IndigoConnector(BaseAirlineConnector):
             try:
                 _open_flight_search_page(page)
                 _dismiss_search_overlays(page)
+                if settings.indigo_search_requires_login:
+                    _ensure_search_account_signed_in(page, session_data)
 
                 _select_widget_airport(page, ".search-widget-form-body__from", req_orig)
                 _select_widget_airport(page, ".search-widget-form-body__to", req_dest)
                 _dismiss_search_overlays(page)
                 _select_widget_date(page, travel_date)
                 _select_passenger_count(page, passenger_count)
+                promo_applied = _apply_promo_code(page, corporate_code) if corporate_code else False
 
                 _dismiss_search_overlays(page)
                 search_btn = _first_visible(
@@ -1365,6 +1457,18 @@ class IndigoConnector(BaseAirlineConnector):
                     corporate_code=corporate_code,
                     flight_number=flight_number,
                     passenger_count=passenger_count,
+                )
+                if corporate_code and promo_applied:
+                    applied_code = corporate_code.strip().upper()
+                    for offer in offers:
+                        offer.is_corporate = True
+                        offer.corporate_code = applied_code
+                _save_search_sample(
+                    search_payload,
+                    origin=req_orig,
+                    destination=req_dest,
+                    travel_date=travel_date,
+                    promo=corporate_code.strip().upper() if promo_applied and corporate_code else None,
                 )
                 if flight_number and not offers:
                     raise RuntimeError(

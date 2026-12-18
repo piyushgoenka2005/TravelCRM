@@ -715,15 +715,54 @@ def fetch_live_offers_for_bucket(
             )
             return offers
 
-    return CONNECTORS["indigo"].search_flights(
-        origin=origin,
-        destination=destination,
-        travel_date=travel_date,
-        cabin=cabin,
-        corporate_code=corporate_code,
-        flight_number=flight_number,
-        passenger_count=passenger_count,
+    search_kwargs: dict = {
+        "origin": origin,
+        "destination": destination,
+        "travel_date": travel_date,
+        "cabin": cabin,
+        "corporate_code": corporate_code,
+        "flight_number": flight_number,
+        "passenger_count": passenger_count,
+    }
+    if not settings.indigo_search_requires_login:
+        return CONNECTORS["indigo"].search_flights(**search_kwargs)
+
+    # Strict live mode: only the secondary search account, signed in, ever searches.
+    search_conn = db.scalar(
+        select(VendorConnection).where(
+            VendorConnection.vendor_code == "indigo",
+            VendorConnection.account_role == "search_pricing",
+        )
     )
+    if search_conn is None or not is_portal_connection_usable(search_conn):
+        raise RuntimeError(
+            "The secondary IndiGo search account is not connected. Connect the "
+            "'Search & Pricing' account on the Suppliers page; the main booking account "
+            "is never used for fare searches."
+        )
+    session_data = (
+        decrypt_secret(search_conn.encrypted_session_data)
+        if search_conn.encrypted_session_data
+        else None
+    )
+    connector = CONNECTORS["indigo"]
+    try:
+        offers = connector.search_flights(
+            **search_kwargs, session_data=session_data, account_role="search_pricing"
+        )
+    except PortalSessionExpiredError:
+        session_data = auto_relogin_portal_connection(db, search_conn)
+        offers = connector.search_flights(
+            **search_kwargs, session_data=session_data, account_role="search_pricing"
+        )
+
+    if corporate_code and not any(offer.is_corporate for offer in offers):
+        raise RuntimeError(
+            f"IndiGo returned no corporate fares for code {corporate_code.upper()} "
+            "(promo/corporate code field missing or code rejected). Fares were not compared, "
+            "to avoid a false price-drop alert."
+        )
+    return offers
 
 
 _JOB_LOCK = threading.Lock()
@@ -1217,6 +1256,10 @@ def cancel_monitoring_job(db: Session, job_id: str) -> JobRun | None:
 def classify_watch_failure(reason: str) -> tuple[str, str]:
     """Map an error string cleanly into a canonical PriceWatch failure code and reason."""
     low = reason.lower()
+    if "search account is not connected" in low or ("search account" in low and "signed out" in low):
+        return ("SEARCH_ACCOUNT_NOT_CONNECTED", reason)
+    if "no corporate fares" in low:
+        return ("CORPORATE_FARE_UNAVAILABLE", reason)
     if "otp" in low or "verification" in low or "2fa" in low:
         return ("OTP_REQUIRED", reason)
     if "credential" in low or "password" in low or "login" in low or "unauthorized" in low:
@@ -1458,6 +1501,7 @@ def run_scheduler_tick(
     succeeded = 0
     failed = 0
     deferred_by_breaker = 0
+    deferred_by_pacing = 0
     results: list[dict] = []
     paused_suppliers: set[str] = set()
 
@@ -1479,6 +1523,11 @@ def run_scheduler_tick(
         if guard.circuit_breaker.is_open():
             paused_suppliers.add(supplier_code)
             deferred_by_breaker += len(items)
+            continue
+        if guard.rate_limiter.background_wait_seconds() > 0:
+            # Background checks are spaced 3-5 min apart: leave the rest due for the next tick
+            # instead of blocking this tick (or the HTTP request) for minutes.
+            deferred_by_pacing += len(items)
             continue
 
         try:
@@ -1548,5 +1597,6 @@ def run_scheduler_tick(
         "succeeded": succeeded,
         "failed": failed,
         "deferred_by_breaker": deferred_by_breaker,
+        "deferred_by_pacing": deferred_by_pacing,
         "results": results,
     }

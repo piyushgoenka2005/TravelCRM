@@ -56,6 +56,16 @@ class Settings(BaseSettings):
     indigo_browser_channel: str = "chrome"
     # How far back the main-account Transaction Report is requested (by booking date).
     indigo_report_lookback_days: int = 180
+    # Live fare searches run only through the secondary (search_pricing) agent account.
+    indigo_search_requires_login: bool = True
+    # Background checks: one search every 3-5 minutes, only during office hours (IST).
+    indigo_background_min_gap_seconds: int = 180
+    indigo_background_max_gap_seconds: int = 300
+    indigo_office_hours_only: bool = True
+    indigo_office_start_hour: int = 9
+    indigo_office_end_hour: int = 20
+    # Save each raw fare-search response (fares only, no passenger data) for validation.
+    indigo_capture_search_samples: bool = True
 
     cors_origins: list[str] = ["http://localhost:5173"]
 

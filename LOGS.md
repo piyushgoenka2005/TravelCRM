@@ -785,3 +785,27 @@ Resolve why automated Playwright searches on `https://www.goindigo.in/` showed `
 - Verification on the real Nov-2026 report (1,112 rows, 677 PNRs, reference date 10-Nov): 444 active, 65 cancelled, 21 flown, 147 fare-unknown (booked before Nov); the old parser wrongly dropped 82 active PNRs as cancelled.
 - Tests: 3 new tests pass; `pytest -q` 16 passed, 4 failing tests are pre-existing and unchanged (stale mocks in search/OTP tests). Frontend `tsc` and `vite build` pass.
 - Not verified live: the Agent Portal date-range inputs (selectors are best-effort; the sync warns when they could not be set).
+
+## Iteration 36 - Phase 2: live corporate fare search via the secondary account only
+
+### Last update
+
+`2026-12-18 IST` - Commit: `pending` - `feat: route fare checks through signed-in secondary corporate account with background pacing`
+
+### Expected change and Functioning
+
+- Fare searches run only through the secondary `search_pricing` account, signed in; the main booking account is refused for searching, and logged-out searching is no longer allowed (`INDIGO_SEARCH_REQUIRES_LOGIN=true`).
+- An expired search-account session triggers the existing re-login/OTP flow for that account.
+- The booking's corporate/promo code is typed into the search form; if IndiGo returns no corporate fares, the check fails with `CORPORATE_FARE_UNAVAILABLE` instead of comparing against non-corporate fares.
+- Background checks are spaced 3-5 minutes apart and run only 09:00-20:00 IST; the 5-minute scheduler tick does one lookup and defers the rest instead of blocking. Live user searches keep the short 15-25 s cooldown and are never blocked by office hours.
+- Raw fare-search responses (fares only) are kept in `.playwright_profiles/search_samples/` (last 40) to confirm corporate product classes for Phase 3.
+- `scripts/validate_search_account.py`: one-day go/no-go run that logs each search to `validation_runs/*.csv` and stops on the first block.
+
+### Edits made
+
+- `app/connectors/indigo.py`: `_ensure_search_account_signed_in`, `_apply_promo_code`, `_save_search_sample`; `search_flights` rejects any role other than `search_pricing`.
+- `app/connectors/indigo_guard.py`: background gap, `SearchWindowClosedError`, `seconds_until_office_hours`, `background_wait_seconds`.
+- `app/monitor.py`: `fetch_live_offers_for_bucket` requires the search account, retries once after re-login, enforces corporate fares; scheduler tick defers by pacing; new failure codes.
+- `app/db.py`, `.env.example`: new `INDIGO_*` settings.
+- Tests: 5 new tests (role refusal, search-account use, corporate-fare guard, office hours/spacing, tick deferral); old test that allowed logged-out search replaced. `pytest -q`: 20 passed, the 4 pre-existing failures unchanged.
+- Not verified live: sign-in detection on the homepage, the promo/corporate code field selectors, and whether corporate fares appear automatically for the corporate agency ID. The validation script and saved samples are how to check these.
