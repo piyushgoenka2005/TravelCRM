@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     indigo_office_end_hour: int = 20
     # Save each raw fare-search response (fares only, no passenger data) for validation.
     indigo_capture_search_samples: bool = True
+    # Estimated IndiGo cost to cancel and rebook one passenger on one journey (INR).
+    # Savings are only real after this; set to your corporate fares' actual charge.
+    indigo_estimated_rebook_cost_per_pax: float = 3000.0
 
     cors_origins: list[str] = ["http://localhost:5173"]
 
@@ -331,6 +334,10 @@ class PriceWatch(Base):
     corporate_code: Mapped[str | None] = mapped_column(String(60), index=True)
     is_corporate: Mapped[bool] = mapped_column(Boolean, default=False)
     pax_count: Mapped[int] = mapped_column(Integer, default=1)
+    # IndiGo product class of the booked fare (fare type); offers must match it.
+    product_class: Mapped[str | None] = mapped_column(String(8))
+    # True when booked_amount is an even split of a multi-journey PNR (no automatic alerts).
+    booked_fare_estimated: Mapped[bool] = mapped_column(Boolean, default=False)
     booked_amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
     currency: Mapped[str] = mapped_column(String(8), default="INR")
     status: Mapped[str] = mapped_column(String(24), default="active", index=True)
@@ -412,7 +419,11 @@ _SQLITE_MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
         ("encrypted_imap_app_password", "TEXT"),
     ),
     "bookings": (("pax_count", "INTEGER DEFAULT 1"),),
-    "price_watches": (("pax_count", "INTEGER DEFAULT 1"),),
+    "price_watches": (
+        ("pax_count", "INTEGER DEFAULT 1"),
+        ("product_class", "VARCHAR(8)"),
+        ("booked_fare_estimated", "BOOLEAN DEFAULT 0"),
+    ),
     "job_runs": (
         ("buckets_total", "INTEGER DEFAULT 0"),
         ("buckets_completed", "INTEGER DEFAULT 0"),

@@ -83,6 +83,24 @@ export function PriceWatchCard({
                   {watch.corporate_code || "CORP"}
                 </span>
               )}
+              {watch.product_class && (
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                  Fare {watch.product_class}
+                </span>
+              )}
+              {(watch.pax_count ?? 1) > 1 && (
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                  {watch.pax_count} pax
+                </span>
+              )}
+              {watch.booked_fare_estimated && (
+                <span
+                  title="Return / multi-city booking: the paid fare is split evenly across journeys, so savings are indicative and no automatic alert is sent."
+                  className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700"
+                >
+                  Estimated fare
+                </span>
+              )}
             </div>
             <div className="mt-1 text-xs font-medium text-slate-700">
               {watch.flight_number ? `${watch.flight_number} · ` : ""}

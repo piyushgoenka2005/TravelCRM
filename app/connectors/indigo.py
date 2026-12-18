@@ -168,6 +168,52 @@ def _parse_report_timestamp(row: dict[str, str]) -> datetime:
     return datetime.min
 
 
+JOURNEY_FLIGHT_SEPARATOR = "/"
+# A next leg is a connection (same journey) only if it leaves from where the previous one
+# landed, within this many hours, and does not fly back to the journey's starting point.
+_MAX_CONNECTION_GAP_HOURS = 16
+
+
+@dataclass(frozen=True)
+class _ReportLeg:
+    origin: str
+    destination: str
+    flight: str
+    departs: datetime
+
+
+def _parse_indigo_dep_datetime(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    cleaned = " ".join(raw.strip().split())
+    for fmt in ("%d-%b-%Y %I:%M:%S %p", "%d-%b-%Y %H:%M:%S", "%d-%b-%Y"):
+        try:
+            return datetime.strptime(cleaned, fmt)
+        except ValueError:
+            continue
+    parsed = _parse_indigo_dep_date(raw)
+    return datetime.combine(parsed, time(0, 0)) if parsed else None
+
+
+def _group_legs_into_journeys(legs: list[_ReportLeg]) -> list[list[_ReportLeg]]:
+    """Group report legs into journeys: connecting legs (e.g. RPR-HYD-GOI) are one journey."""
+    journeys: list[list[_ReportLeg]] = []
+    for leg in sorted(legs, key=lambda item: item.departs):
+        if journeys:
+            current = journeys[-1]
+            prev = current[-1]
+            gap_h = (leg.departs - prev.departs).total_seconds() / 3600.0
+            if (
+                prev.destination == leg.origin
+                and leg.destination != current[0].origin
+                and 0 < gap_h <= _MAX_CONNECTION_GAP_HOURS
+            ):
+                current.append(leg)
+                continue
+        journeys.append([leg])
+    return journeys
+
+
 @dataclass
 class TransactionReportSummary:
     """Result of reading an IndiGo Transaction Report: what to watch and what to retire."""
@@ -243,31 +289,35 @@ def analyze_transaction_report_csv(
             summary.cancelled_pnrs.add(pnr)
             continue
 
-        legs: list[tuple[str, str, str, date]] = []
+        legs: list[_ReportLeg] = []
         for leg_col, flt_col, dt_col in _LEG_COLUMNS:
             route = (latest.get(leg_col) or "").strip().upper()
             flt = _normalize_flight_no(latest.get(flt_col))
-            dep_date = _parse_indigo_dep_date(latest.get(dt_col))
-            if "-" in route and flt and dep_date is not None:
+            dep_at = _parse_indigo_dep_datetime(latest.get(dt_col))
+            if "-" in route and flt and dep_at is not None:
                 orig, dest = [p.strip() for p in route.split("-", 1)]
                 if len(orig) == 3 and len(dest) == 3:
-                    legs.append((orig, dest, flt, dep_date))
+                    legs.append(_ReportLeg(orig, dest, flt, dep_at))
         if not legs:
             summary.unknown_fare_pnrs.add(pnr)
             continue
 
-        upcoming = [leg for leg in legs if leg[3] >= today]
+        journeys = _group_legs_into_journeys(legs)
+        upcoming = [j for j in journeys if j[0].departs.date() >= today]
         if not upcoming:
             summary.flown_pnrs.add(pnr)
             continue
 
         pax_count = max(1, int(_to_float(latest.get("PaxCount")) or 1))
         airfare_total = net_total - net_addons if net_total > net_addons else net_total
-        # TODO(phase 3): the report has no per-leg fare, so the journey fare is split evenly.
-        fare_per_leg = round(airfare_total / pax_count / len(legs), 2)
-        if fare_per_leg <= 0:
+        # The report has one total per PNR. A one-journey PNR (direct or connecting) gets its
+        # exact per-passenger fare; with several journeys (return / multi-city) the split is an
+        # estimate, and those watches never raise automatic alerts.
+        fare_per_journey = round(airfare_total / pax_count / len(journeys), 2)
+        if fare_per_journey <= 0:
             summary.unknown_fare_pnrs.add(pnr)
             continue
+        fare_is_estimated = len(journeys) > 1
 
         promo = (latest.get("BookingPromoCode") or "").strip().upper() or None
         product_classes = [
@@ -276,29 +326,33 @@ def analyze_transaction_report_csv(
         surname = _extract_surname(latest.get("Name1"))
         summary.active_pnrs.add(pnr)
 
-        for leg_index, (orig, dest, flt, dep_date) in enumerate(legs):
-            if dep_date < today:
-                continue
+        leg_index = 0
+        for journey in journeys:
+            first = journey[0]
             product_class = (
                 product_classes[leg_index]
                 if len(product_classes) == len(legs)
                 else (product_classes[0] if product_classes else None)
             )
+            leg_index += len(journey)
+            if first.departs.date() < today:
+                continue
             summary.records.append(
                 PnrRecord(
                     pnr=pnr,
                     passenger_last_name=surname,
                     airline_code="6E",
-                    origin=orig,
-                    destination=dest,
-                    travel_date=dep_date,
-                    flight_number=flt,
+                    origin=first.origin,
+                    destination=journey[-1].destination,
+                    travel_date=first.departs.date(),
+                    flight_number=JOURNEY_FLIGHT_SEPARATOR.join(leg.flight for leg in journey),
                     cabin=_map_cabin(product_class),
-                    paid_fare=fare_per_leg,
+                    paid_fare=fare_per_journey,
                     fare_family=product_class,
                     corporate_code=promo,
                     is_corporate=promo is not None,
                     pax_count=pax_count,
+                    fare_is_estimated=fare_is_estimated,
                 )
             )
 
@@ -308,7 +362,7 @@ def analyze_transaction_report_csv(
 def parse_transaction_report_csv(
     csv_text: str, *, reference_date: date | None = None
 ) -> list[PnrRecord]:
-    """Parse an IndiGo Transaction Report CSV into upcoming, still-active PNR legs."""
+    """Parse an IndiGo Transaction Report CSV into upcoming, still-active PNR journeys."""
     return analyze_transaction_report_csv(csv_text, reference_date=reference_date).records
 
 
@@ -972,7 +1026,13 @@ def _parse_flight_search_json(
     offers: list[FlightOffer] = []
     req_orig = origin.upper()
     req_dest = destination.upper()
-    req_flight = _normalize_flight_no(flight_number) if flight_number else None
+    req_flight = (
+        JOURNEY_FLIGHT_SEPARATOR.join(
+            _normalize_flight_no(part) for part in flight_number.split(JOURNEY_FLIGHT_SEPARATOR)
+        )
+        if flight_number
+        else None
+    )
     rejected_incomplete = 0
 
     for trip in trips:
@@ -983,7 +1043,7 @@ def _parse_flight_search_json(
             if not isinstance(journey, dict) or journey.get("isSold"):
                 continue
             segments = journey.get("segments") or []
-            if len(segments) != 1 or not isinstance(segments[0], dict):
+            if not segments or not all(isinstance(seg, dict) for seg in segments):
                 continue
 
             designator = journey.get("designator") or {}
@@ -995,21 +1055,27 @@ def _parse_flight_search_json(
             if orig != req_orig or dest != req_dest:
                 continue
 
-            ident = (segments[0].get("identifier") or {})
-            if not isinstance(ident, dict):
-                rejected_incomplete += 1
+            # One flight number per segment; a connecting journey becomes "6E-7556/6E-311",
+            # matching how journeys are stored from the Transaction Report.
+            segment_flights: list[str] = []
+            carrier = ""
+            for seg in segments:
+                ident = seg.get("identifier") or {}
+                if not isinstance(ident, dict):
+                    segment_flights = []
+                    break
+                carrier = str(ident.get("carrierCode") or "").strip().upper()
+                raw_number = str(ident.get("identifier") or "").strip()
+                if carrier != "6E" or not raw_number:
+                    segment_flights = []
+                    break
+                raw_flight_number = (
+                    raw_number if raw_number.upper().startswith("6E") else f"{carrier}{raw_number}"
+                )
+                segment_flights.append(_normalize_flight_no(raw_flight_number))
+            if not segment_flights or not all(segment_flights):
                 continue
-            carrier = str(ident.get("carrierCode") or "").strip().upper()
-            raw_number = str(ident.get("identifier") or "").strip()
-            if not carrier or not raw_number:
-                rejected_incomplete += 1
-                continue
-            raw_flight_number = (
-                raw_number if raw_number.upper().startswith("6E") else f"{carrier}{raw_number}"
-            )
-            flight_num = _normalize_flight_no(raw_flight_number)
-            if carrier != "6E" or not flight_num:
-                continue
+            flight_num = JOURNEY_FLIGHT_SEPARATOR.join(segment_flights)
             if req_flight and flight_num != req_flight:
                 continue
 
@@ -1089,10 +1155,11 @@ def _parse_flight_search_json(
                         comparison_status=(
                             "comparable"
                             if mapped_cabin.lower() == cabin.lower()
-                            and pc in _FARE_FAMILY_BY_PRODUCT
+                            and pc
                             and passenger_count == 1
                             else "incomplete"
                         ),
+                        product_class=pc or None,
                     )
                 )
 

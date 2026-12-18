@@ -30,6 +30,8 @@ class FlightOffer(BaseModel):
     currency: str = "INR"
     offer_ref: str | None = None
     comparison_status: Literal["comparable", "incomplete"] = "comparable"
+    # Raw IndiGo product class (fare type code, e.g. "F", "R"), compared with the booking's.
+    product_class: str | None = None
 
 
 class PnrRecord(BaseModel):
@@ -51,6 +53,8 @@ class PnrRecord(BaseModel):
     corporate_code: str | None = None
     is_corporate: bool = False
     pax_count: int = 1
+    # True when the paid fare is an even split of a multi-journey PNR total (not exact).
+    fare_is_estimated: bool = False
 
 
 class BaseAirlineConnector(ABC):

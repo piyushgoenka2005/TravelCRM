@@ -185,6 +185,8 @@ def ensure_price_watch_for_pnr_record(
     booking_ref: str | None = None,
     service_type: str = "flight",
     currency: str = "INR",
+    product_class: str | None = None,
+    fare_is_estimated: bool = False,
 ) -> PriceWatch:
     """Create canonical Booking + PriceWatch records idempotently when a PNR watch is enrolled."""
     norm_pnr = pnr.strip().upper()
@@ -209,6 +211,8 @@ def ensure_price_watch_for_pnr_record(
     )
     if existing is not None:
         existing.pax_count = pax_count
+        existing.product_class = product_class or existing.product_class
+        existing.booked_fare_estimated = fare_is_estimated
         # Keep the watch in step with the latest report (add-ons, pax changes, corporate code).
         existing.booked_amount = to_minor_units(paid_fare)
         if corporate_code:
@@ -275,6 +279,8 @@ def ensure_price_watch_for_pnr_record(
         corporate_code=booking.corporate_code,
         is_corporate=booking.is_corporate,
         pax_count=pax_count,
+        product_class=product_class,
+        booked_fare_estimated=fare_is_estimated,
         booked_amount=booked_minor,
         currency=booking.currency,
         status="active",
@@ -327,7 +333,7 @@ def upsert_pnr_records(db: Session, records: list[PnrRecord]) -> tuple[int, int]
                     is_corporate=record.is_corporate,
                     pax_count=record.pax_count,
                     paid_fare=record.paid_fare,
-                    estimated_reissue_fee=0.0,
+                    estimated_reissue_fee=settings.indigo_estimated_rebook_cost_per_pax,
                     interval_minutes=480,
                 )
             )
@@ -347,6 +353,8 @@ def upsert_pnr_records(db: Session, records: list[PnrRecord]) -> tuple[int, int]
             corporate_code=record.corporate_code,
             is_corporate=record.is_corporate,
             pax_count=record.pax_count,
+            product_class=record.fare_family,
+            fare_is_estimated=record.fare_is_estimated,
         )
     db.commit()
     return len(records), added
@@ -586,6 +594,12 @@ def is_offer_comparable(watch: PnrWatch, offer: FlightOffer) -> bool:
         return False
     if offer.cabin.lower() != watch.cabin.lower():
         return False
+    if (
+        watch.fare_family
+        and len(watch.fare_family) <= 3
+        and (not offer.product_class or offer.product_class.upper() != watch.fare_family.upper())
+    ):
+        return False
     if watch.is_corporate:
         if not offer.is_corporate:
             return False
@@ -617,7 +631,12 @@ def evaluate_watch_against_offers(
         return {"watch_id": watch.id, "pnr": watch.pnr, "status": "no_matching_offer"}
 
     watch.last_observed_fare = best.total_fare
-    price_diff = round(watch.paid_fare - best.total_fare, 2)
+    # Per-passenger fares; net of the estimated cancel-and-rebook cost, for all passengers.
+    price_diff = round(
+        (watch.paid_fare - best.total_fare - (watch.estimated_reissue_fee or 0.0))
+        * max(1, watch.pax_count or 1),
+        2,
+    )
 
     db.add(
         FareHistory(
@@ -935,7 +954,7 @@ def run_monitoring_cycle(
                     watch.depart_at.date(),
                     watch.cabin_class,
                     corp_key,
-                    watch.pax_count,
+                    1,  # search 1 seat: fares compared per passenger
                 )
                 buckets.setdefault(key, []).append(watch)
         else:
@@ -964,7 +983,7 @@ def run_monitoring_cycle(
                     watch.travel_date,
                     watch.cabin,
                     corp_key,
-                    watch.pax_count,
+                    1,  # search 1 seat: fares compared per passenger
                 )
                 buckets.setdefault(key, []).append(watch)
 
@@ -1297,6 +1316,10 @@ def is_saas_offer_comparable(watch: PriceWatch, offer: FlightOffer) -> bool:
         return False
     if offer.cabin.lower() != watch.cabin_class.lower():
         return False
+    if watch.product_class and (
+        not offer.product_class or offer.product_class.upper() != watch.product_class.upper()
+    ):
+        return False  # different fare type (e.g. corporate vs retail): not like-for-like
     if watch.is_corporate:
         if not offer.is_corporate:
             return False
@@ -1335,8 +1358,14 @@ def evaluate_price_watch_against_offers(
         db.commit()
         return {"watch_id": watch.id, "pnr": watch.pnr, "status": "no_matching_offer"}
 
+    # Both amounts are per passenger (watches store the per-pax paid fare and searches use
+    # one seat). Real savings = (booked - live) minus the cost to cancel and rebook,
+    # for every passenger on the booking.
     checked_amount = to_minor_units(best.total_fare)
-    price_delta = watch.booked_amount - checked_amount
+    pax = max(1, watch.pax_count or 1)
+    rebook_cost_minor = to_minor_units(settings.indigo_estimated_rebook_cost_per_pax)
+    gross_per_pax = watch.booked_amount - checked_amount
+    price_delta = (gross_per_pax - rebook_cost_minor) * pax
 
     watch.current_amount = checked_amount
     watch.price_delta = price_delta
@@ -1359,12 +1388,18 @@ def evaluate_price_watch_against_offers(
             "refundable": best.refundable,
             "offer_ref": best.offer_ref,
             "total_fare_major": best.total_fare,
+            "product_class": best.product_class,
+            "pax_count": pax,
+            "gross_saving_per_pax_major": round(gross_per_pax / 100.0, 2),
+            "rebook_cost_per_pax_major": round(rebook_cost_minor / 100.0, 2),
+            "net_saving_total_major": round(price_delta / 100.0, 2),
+            "booked_fare_estimated": watch.booked_fare_estimated,
         },
         checked_at=ref_now,
     )
     db.add(snapshot)
 
-    pct_threshold = round(watch.booked_amount * (tenant.default_min_savings_pct / 100.0))
+    pct_threshold = round(watch.booked_amount * pax * (tenant.default_min_savings_pct / 100.0))
     threshold_minor = max(tenant.default_min_savings_amount, pct_threshold)
 
     alert_sent = False
@@ -1373,7 +1408,9 @@ def evaluate_price_watch_against_offers(
         already_notified_lower = (
             watch.last_notified_amount is not None and checked_amount >= watch.last_notified_amount
         )
-        if not already_notified_lower:
+        # A multi-journey PNR's booked fare is an even split, so the saving is only indicative:
+        # show it on the card, but do not send an automatic alert.
+        if not already_notified_lower and not watch.booked_fare_estimated:
             checked_label = ref_now.astimezone(IST_TZ).strftime("%d %b %Y %H:%M IST")
             net_savings_major = round(price_delta / 100.0, 2)
             booked_major = round(watch.booked_amount / 100.0, 2)
@@ -1477,7 +1514,7 @@ def run_scheduler_tick(
             pw.depart_at.date(),
             pw.cabin_class,
             corp_key,
-            pw.pax_count,
+            1,  # search 1 seat: fares compared per passenger
         )
         buckets.setdefault(key, []).append((pw, tenant))
 

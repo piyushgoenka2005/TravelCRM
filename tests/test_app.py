@@ -9,6 +9,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import app.db as db_module
+import app.monitor as monitor_module
+from app.connectors.base import FlightOffer
 from app.connectors.indigo import (
     CONNECTORS,
     _open_flight_search_page,
@@ -32,6 +34,7 @@ from app.connectors.indigo_guard import (
 )
 from app.connectors.indigo_ndc import ndc_connector, request_with_retry
 from app.db import (
+    AgencyTenant,
     Base,
     NdcConnection,
     PriceWatch,
@@ -40,7 +43,13 @@ from app.db import (
     settings,
 )
 from app.main import app
-from app.monitor import IST_TZ, fetch_live_offers_for_bucket, next_ist_check_slot
+from app.monitor import (
+    IST_TZ,
+    ensure_price_watch_for_pnr_record,
+    evaluate_price_watch_against_offers,
+    fetch_live_offers_for_bucket,
+    next_ist_check_slot,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +74,8 @@ def isolated_test_env(
     monkeypatch.setattr(settings, "indigo_background_min_gap_seconds", 0)
     monkeypatch.setattr(settings, "indigo_background_max_gap_seconds", 0)
     monkeypatch.setattr(settings, "indigo_capture_search_samples", False)
+    # Older tests assert raw fare differences; rebook cost is covered by dedicated tests.
+    monkeypatch.setattr(settings, "indigo_estimated_rebook_cost_per_pax", 0.0)
     limiter = get_supplier_guard("indigo_6e").rate_limiter
     limiter._next_allowed_at = 0.0
     limiter._next_background_at = 0.0
@@ -1333,3 +1344,179 @@ def test_scheduler_tick_runs_one_background_lookup_and_defers_the_rest(
         body = tick.json()
         assert len(searched) == 1
         assert body["deferred_by_pacing"] == 1
+
+
+def test_report_groups_connecting_legs_into_one_journey() -> None:
+    today = date(2026, 12, 1)
+    booked = datetime(2026, 11, 20, 10, 0)
+
+    header = (
+        "Transaction Date,PaymentDtm,RecordLocator,PaymentStatus,PaymentAmount,PaxCount,Name1,"
+        "ProductClass,BookingPromoCode,Total,BaseFare,"
+        "First Leg,First Leg Flight No,First Leg Dep Date,"
+        "Second Leg,Second Leg Flight No,Second Leg Dep Date,"
+        "Third Leg,Third Leg Flight No,Third Leg Dep Date\n"
+    )
+    stamp = booked.strftime("%d-%b-%Y %I:%M:%S %p")
+    rows = [
+        # RPR-HYD-GOI connection (same day) + GOI-RPR return three days later, 3 pax
+        (
+            f"20-Nov-2026,{stamp},CONN01,Approved,36000,3,Ravi Rao,F/ F/ F,coepl,36000,30000,"
+            "RPR-HYD,7556,10-Dec-2026 09:30:00 AM,HYD-GOI, 311,10-Dec-2026 02:00:00 PM,"
+            "GOI-RPR, 210,13-Dec-2026 02:05:00 PM\n"
+        ),
+        # Same-day out-and-back DEL-BOM-DEL is two journeys, not a connection
+        (
+            f"20-Nov-2026,{stamp},DAYRT1,Approved,12000,1,Asha Iyer,F/ F,ckdia,12000,10000,"
+            "DEL-BOM,204,10-Dec-2026 07:00:00 AM,BOM-DEL,205,10-Dec-2026 07:00:00 PM,,,\n"
+        ),
+        # One-way connection only: exact fare
+        (
+            f"20-Nov-2026,{stamp},ONEWAY,Approved,9000,1,Neha Das,R/ R,,9000,7500,"
+            "CCU-DEL,6713,11-Dec-2026 06:00:00 AM,DEL-IXC,2012,11-Dec-2026 11:30:00 AM,,,\n"
+        ),
+    ]
+    summary = analyze_transaction_report_csv(header + "".join(rows), reference_date=today)
+    got = {(r.pnr, r.origin, r.destination, r.flight_number): r for r in summary.records}
+
+    conn = got[("CONN01", "RPR", "GOI", "6E-7556/6E-311")]
+    assert conn.fare_is_estimated is True  # two journeys share one PNR total
+    assert conn.paid_fare == 6000.0  # 36000 / 3 pax / 2 journeys
+    assert ("CONN01", "GOI", "RPR", "6E-210") in got
+
+    assert ("DAYRT1", "DEL", "BOM", "6E-204") in got
+    assert ("DAYRT1", "BOM", "DEL", "6E-205") in got
+
+    oneway = got[("ONEWAY", "CCU", "IXC", "6E-6713/6E-2012")]
+    assert oneway.fare_is_estimated is False
+    assert oneway.paid_fare == 9000.0
+    assert oneway.fare_family == "R"
+    assert oneway.corporate_code is None
+
+
+def test_search_parser_returns_connecting_journeys_with_product_class() -> None:
+    payload = {
+        "data": {
+            "trips": [
+                {
+                    "journeysAvailable": [
+                        {
+                            "isSold": False,
+                            "designator": {
+                                "origin": "RPR",
+                                "destination": "GOI",
+                                "departure": "2030-01-15T09:30:00+05:30",
+                                "arrival": "2030-01-15T16:10:00+05:30",
+                            },
+                            "segments": [
+                                {"identifier": {"carrierCode": "6E", "identifier": "7556"}},
+                                {"identifier": {"carrierCode": "6E", "identifier": "311"}},
+                            ],
+                            "passengerFares": [
+                                {"totalFareAmount": 9100, "productClass": "F", "FareClass": "Economy"},
+                                {"totalFareAmount": 7400, "productClass": "R", "FareClass": "Economy"},
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+    offers = _parse_flight_search_json(
+        payload,
+        origin="RPR",
+        destination="GOI",
+        travel_date=date(2030, 1, 15),
+        cabin="Economy",
+        flight_number="6E-7556/6E-311",
+    )
+    assert [(o.flight_number, o.product_class, o.total_fare) for o in offers] == [
+        ("6E-7556/6E-311", "R", 7400),
+        ("6E-7556/6E-311", "F", 9100),
+    ]
+    assert all(o.comparison_status == "comparable" for o in offers)
+
+
+def _offer(fare: float, product_class: str, flight: str = "6E-204") -> FlightOffer:
+    dep = datetime(2030, 1, 15, 2, 0, tzinfo=UTC)
+    return FlightOffer(
+        vendor_code="indigo",
+        vendor_name="IndiGo",
+        airline_code="6E",
+        airline_name="IndiGo",
+        flight_number=flight,
+        origin="DEL",
+        destination="BOM",
+        departure_time=dep,
+        arrival_time=dep + timedelta(hours=2),
+        cabin="Economy",
+        total_fare=fare,
+        product_class=product_class,
+        is_corporate=True,
+        corporate_code="CKDIA",
+    )
+
+
+def test_like_for_like_comparison_net_of_rebook_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "indigo_estimated_rebook_cost_per_pax", 3000.0)
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        monitor_module, "send_price_drop_notification", lambda **kw: sent.append(kw) or "in_app"
+    )
+    travel = date.today() + timedelta(days=20)
+
+    with db_module.SessionLocal() as db:
+        tenant = db.get(AgencyTenant, "default_agency") or monitor_module.ensure_default_tenant(db)
+        tenant.default_min_savings_amount = 100_00
+        tenant.default_min_savings_pct = 0.0
+
+        def watch(pnr: str, *, paid: float, pax: int, estimated: bool = False):
+            pw = ensure_price_watch_for_pnr_record(
+                db,
+                tenant=tenant,
+                pnr=pnr,
+                passenger_last_name="RAO",
+                supplier_code="indigo_6e",
+                origin="DEL",
+                destination="BOM",
+                travel_date=travel,
+                flight_number="6E-204",
+                cabin="Economy",
+                paid_fare=paid,
+                corporate_code="CKDIA",
+                is_corporate=True,
+                pax_count=pax,
+                product_class="F",
+                fare_is_estimated=estimated,
+            )
+            db.commit()
+            return pw
+
+        # Only a different fare type is cheaper: not like-for-like, so no comparison.
+        pw1 = watch("FARE01", paid=9000, pax=1)
+        res = evaluate_price_watch_against_offers(db, pw1, [_offer(4000, "R")], tenant=tenant)
+        assert res["status"] == "no_matching_offer"
+
+        # Same fare type, 2 pax: (9000 - 5000 - 3000 rebook) x 2 = 2000 net saving.
+        pw2 = watch("FARE02", paid=9000, pax=2)
+        res = evaluate_price_watch_against_offers(
+            db, pw2, [_offer(4000, "R"), _offer(5000, "F")], tenant=tenant
+        )
+        assert res["current_amount"] == 5000_00
+        assert res["price_delta"] == 2000_00
+        assert res["alert_sent"] is True
+        assert len(sent) == 1
+
+        # Saving smaller than the rebook cost: no drop, no alert.
+        pw3 = watch("FARE03", paid=9000, pax=1)
+        res = evaluate_price_watch_against_offers(db, pw3, [_offer(7000, "F")], tenant=tenant)
+        assert res["price_delta"] == -1000_00
+        assert res["alert_sent"] is False
+        assert res["status"] == "active"
+
+        # Estimated (multi-journey) booked fare: flagged on the card, but no automatic alert.
+        pw4 = watch("FARE04", paid=9000, pax=1, estimated=True)
+        res = evaluate_price_watch_against_offers(db, pw4, [_offer(3000, "F")], tenant=tenant)
+        assert res["status"] == "price_dropped"
+        assert res["alert_sent"] is False
+        assert len(sent) == 1

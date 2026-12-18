@@ -258,6 +258,8 @@ def _serialize_price_watch(pw: PriceWatch) -> dict:
         "corporate_code": pw.corporate_code,
         "is_corporate": pw.is_corporate,
         "pax_count": pw.pax_count,
+        "product_class": pw.product_class,
+        "booked_fare_estimated": pw.booked_fare_estimated,
         "booked_amount": pw.booked_amount,
         "currency": pw.currency,
         "status": pw.status,

@@ -809,3 +809,27 @@ Resolve why automated Playwright searches on `https://www.goindigo.in/` showed `
 - `app/db.py`, `.env.example`: new `INDIGO_*` settings.
 - Tests: 5 new tests (role refusal, search-account use, corporate-fare guard, office hours/spacing, tick deferral); old test that allowed logged-out search replaced. `pytest -q`: 20 passed, the 4 pre-existing failures unchanged.
 - Not verified live: sign-in detection on the homepage, the promo/corporate code field selectors, and whether corporate fares appear automatically for the corporate agency ID. The validation script and saved samples are how to check these.
+
+## Iteration 37 - Phase 3: like-for-like fare comparison
+
+### Last update
+
+`2026-12-18 IST` - Commit: `pending` - `feat: compare fares per journey, fare type and passenger, net of rebook cost`
+
+### Expected change and Functioning
+
+- Connecting legs (e.g. RPR-HYD-GOI) are one journey watched as `6E-7556/6E-311` and matched against IndiGo's connecting itinerary, not against separate direct flights. Rule: next leg leaves where the previous landed, within 16 h, and does not return to the journey's origin.
+- One-journey PNRs (about 90% of the Nov report: 610 of 677) carry their exact per-passenger fare. Return / multi-city PNRs split the total evenly per journey and are flagged `booked_fare_estimated`: their savings show on the card ("Estimated fare") but never trigger an automatic alert.
+- Live offers must have the same product class (fare type) as the booking; a cheaper different fare type is not compared.
+- Searches always use one seat, so the live fare is per passenger; savings = (booked - live - rebook cost) x passengers. `INDIGO_ESTIMATED_REBOOK_COST_PER_PAX` defaults to 3000 INR; the percentage threshold now uses the whole booking's value.
+- Legacy PNR-watch path also subtracts the rebook cost and checks fare type.
+
+### Edits made
+
+- `app/connectors/indigo.py`: `_group_legs_into_journeys`, `_parse_indigo_dep_datetime`; search parser accepts multi-segment journeys and returns `product_class`.
+- `app/connectors/base.py`: `FlightOffer.product_class`, `PnrRecord.fare_is_estimated`.
+- `app/db.py` + `alembic/versions/0004_price_watch_fare_type.py`: `price_watches.product_class`, `booked_fare_estimated` (SQLite auto-upgrade verified on a copy of the local DB); `indigo_estimated_rebook_cost_per_pax` setting.
+- `app/monitor.py`: comparator checks fare type; evaluation is per-pax and net of rebook cost; bucket keys always search 1 seat.
+- Frontend: fare-type, pax and "Estimated fare" badges.
+- Tests: 3 new tests (journey grouping, connecting-journey parsing, net like-for-like comparison). `pytest -q`: 23 passed, the 4 pre-existing failures unchanged.
+- Assumptions to confirm with saved search samples: the report's `ProductClass` and the search response's `productClass` use the same codes; one-seat `totalFareAmount` is the per-passenger fare. Watches created per leg in Phase 1 are retired as "changed" on the next sync and recreated per journey.

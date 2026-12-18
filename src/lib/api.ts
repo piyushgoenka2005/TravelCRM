@@ -313,7 +313,7 @@ export async function importTransactionReport(csvText: string): Promise<PnrRepor
 export function describePnrReportSync(res: PnrReportSyncResult, source: string): string {
   const retired = res.retired ?? { cancelled: 0, changed: 0, flown: 0 };
   const parts = [
-    `${source}: ${res.active_pnrs ?? res.fetched} active PNR(s), ${res.legs_to_watch ?? res.fetched} flight leg(s) watched (${res.newly_enrolled} new).`,
+    `${source}: ${res.active_pnrs ?? res.fetched} active PNR(s), ${res.legs_to_watch ?? res.fetched} journey(s) watched (${res.newly_enrolled} new).`,
   ];
   if (res.report_rows != null) {
     parts.push(
@@ -528,6 +528,9 @@ export interface SaaSPriceWatchItem {
   cabin_class: string;
   corporate_code: string | null;
   is_corporate: boolean;
+  pax_count?: number;
+  product_class?: string | null;
+  booked_fare_estimated?: boolean;
   booked_amount: number;
   currency: string;
   status: "active" | "price_dropped" | "failing" | "paused" | "cancelled" | "changed" | "flown";
