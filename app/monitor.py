@@ -1520,6 +1520,20 @@ def run_scheduler_tick(
 
     ordered_buckets = sorted(buckets.items(), key=lambda item: (item[0][4], item[0][2], item[0][3]))
 
+    if not ordered_buckets:
+        # Nothing due: don't record an empty job every 5 minutes.
+        return {
+            "job_id": None,
+            "due_watches": 0,
+            "deduplicated_lookups": 0,
+            "checked": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "deferred_by_breaker": 0,
+            "deferred_by_pacing": 0,
+            "results": [],
+        }
+
     job = JobRun(
         job_type="price_watch_scheduler",
         trigger=trigger,

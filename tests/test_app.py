@@ -1520,3 +1520,38 @@ def test_like_for_like_comparison_net_of_rebook_cost(monkeypatch: pytest.MonkeyP
         assert res["status"] == "price_dropped"
         assert res["alert_sent"] is False
         assert len(sent) == 1
+
+
+def test_desktop_mode_serves_dashboard_and_keeps_api(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+
+    from app.desktop import mount_dashboard, run_scheduler_once
+
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html>dashboard</html>", encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("console.log(1)", encoding="utf-8")
+    (tmp_path / "secret.txt").write_text("nope", encoding="utf-8")
+
+    desktop_app = FastAPI()
+
+    @desktop_app.get("/")
+    def _root() -> dict:
+        return {"json": True}
+
+    @desktop_app.get("/api/v1/health")
+    def _health() -> dict:
+        return {"status": "ok"}
+
+    mount_dashboard(desktop_app, dist)
+    with TestClient(desktop_app) as client:
+        assert "dashboard" in client.get("/").text
+        assert "dashboard" in client.get("/price-watch").text  # SPA route
+        assert client.get("/assets/app.js").text == "console.log(1)"
+        assert client.get("/api/v1/health").json() == {"status": "ok"}
+        assert client.get("/api/v1/missing").status_code == 404
+        assert "nope" not in client.get("/..%2Fsecret.txt").text
+
+    result = run_scheduler_once()
+    assert result is not None
+    assert result["checked"] == 0

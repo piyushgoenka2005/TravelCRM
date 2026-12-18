@@ -41,6 +41,32 @@ Travelcrm/
 3. **Auto PNR Watch & Alerts (`/api/v1/pnr-watches`, `POST /api/v1/cron/check-pnrs`, `GET /api/v1/alerts`)**
    - Calculates `Paid Fare - Observed Fare - Est. Reissue Fee >= Min Net Savings` with duplicate-alert suppression.
 
+## Office Laptop (Desktop Mode)
+
+Runs everything on one office computer so all IndiGo traffic leaves from that laptop:
+dashboard + API at `http://127.0.0.1:8765` (this computer only) and the background
+Price Watch scheduler (one check every 3-5 minutes, 09:00-20:00 IST).
+
+One-time setup (needs Python 3.12+, Node.js 20+, Google Chrome):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File desktop\setup.ps1
+```
+
+This installs packages, builds the dashboard, creates `.env` with a new encryption key
+(only if `.env` does not exist yet), and adds two shortcuts:
+- **Start-up**: starts the app quietly when you sign in to Windows.
+- **Desktop - "Travel Price Watch"**: opens the dashboard (starts the app if needed).
+
+Then: Suppliers page -> connect the main account (PNR import) and the secondary corporate
+account (fare search); Price Watch page -> **Import Transaction Report**.
+
+- Logs: `logs\desktop.log`. Remove shortcuts: `desktop\uninstall-shortcuts.ps1`.
+- After pulling code changes: `npm run build`, then restart the app (sign out/in, or end
+  `pythonw.exe` in Task Manager and double-click the desktop shortcut).
+- Before relying on automatic checks, run the one-day test:
+  `.venv\Scripts\python.exe scripts\validate_search_account.py --max-searches 25`
+
 ## Local Quick Start
 
 ```powershell

@@ -833,3 +833,23 @@ Resolve why automated Playwright searches on `https://www.goindigo.in/` showed `
 - Frontend: fare-type, pax and "Estimated fare" badges.
 - Tests: 3 new tests (journey grouping, connecting-journey parsing, net like-for-like comparison). `pytest -q`: 23 passed, the 4 pre-existing failures unchanged.
 - Assumptions to confirm with saved search samples: the report's `ProductClass` and the search response's `productClass` use the same codes; one-seat `totalFareAmount` is the per-passenger fare. Watches created per leg in Phase 1 are retired as "changed" on the next sync and recreated per journey.
+
+## Iteration 38 - Phase 4: desktop mode for the office laptop
+
+### Last update
+
+`2026-12-18 IST` - Commit: `pending` - `feat: desktop mode with local dashboard, in-process scheduler and Windows shortcuts`
+
+### Expected change and Functioning
+
+- One local process (`desktop/travelwatch_desktop.py`, run with `pythonw.exe`, no console) serves the built dashboard and the API on `127.0.0.1:8765` only, and runs the Price Watch scheduler every 5 minutes in-process (no Redis/arq needed). Pacing and office hours from Phase 2 still apply, so at most one IndiGo check per tick.
+- Launching again while running just opens the dashboard; a busy port is reported in the log.
+- `desktop/setup.ps1`: venv + packages, dashboard build, `.env` with a freshly generated `APP_ENCRYPTION_KEY` (new installs only), and shortcuts. `install-shortcuts.ps1` / `uninstall-shortcuts.ps1` manage the Start-up and Desktop shortcuts for the current user.
+- Scheduler ticks with nothing due no longer create empty job records.
+
+### Edits made
+
+- New `app/desktop.py` (`mount_dashboard`, `run_scheduler_once`, `BackgroundScheduler`), `desktop/` launcher and PowerShell scripts, README section.
+- `app/monitor.py`: early return in `run_scheduler_tick` when nothing is due.
+- Verification: launcher smoke test in fixture mode on a spare port (health, dashboard, SPA route, static asset, API 404, path-traversal attempt returns the SPA shell, second launch exits and reuses the running instance); `.env` key substitution tested in a scratch folder; new desktop-mode test; `pytest -q` 24 passed, 4 pre-existing failures unchanged.
+- Not run: `setup.ps1` / shortcut creation on this machine (they change the user's Start-up folder and install packages); no system-tray icon yet.
