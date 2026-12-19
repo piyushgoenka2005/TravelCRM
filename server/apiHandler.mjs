@@ -406,10 +406,12 @@ export async function handleApiRequest(req, res) {
 
     if (method === "GET" && pathname === "/api/v1/pnr-watches") {
       const items = await withDb(async (c) => {
+        await c.query("DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'");
         const result = await c.query(`
           SELECT *
           FROM price_watches
           WHERE status IN ('active', 'price_dropped', 'paused')
+            AND depart_at > NOW() + INTERVAL '48 hours'
           ORDER BY depart_at ASC
           LIMIT 25
         `);
@@ -452,9 +454,11 @@ export async function handleApiRequest(req, res) {
       const q = (urlObj.searchParams.get("q") || "").trim().toUpperCase();
 
       const data = await withDb(async (c) => {
+        await c.query("DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'");
         const allRes = await c.query(`
           SELECT *
           FROM price_watches
+          WHERE depart_at > NOW() + INTERVAL '48 hours'
           ORDER BY
             CASE status
               WHEN 'price_dropped' THEN 0

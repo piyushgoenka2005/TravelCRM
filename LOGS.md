@@ -1309,3 +1309,23 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
 - Verification:
   - Verified Chrome launch (`chromiumSandbox: true`, `ignoreDefaultArgs: ["--enable-automation", "--no-sandbox"]`) on `https://access.goindigo.in/?linkNav=partner-login_header` (`User Id: true | Enter Password: true | Login btn: true`).
   - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 3.30s`).
+
+## Iteration 60 — Enforce 48-hour web check-in cutoff on Price Watch tickets
+
+### Last update
+
+`2026-12-20 00:18 IST` · Commit: `pending-manual-commit` — `Remove and exclude Price Watch tickets departing within 48 hours`
+
+### Expected change and Functioning
+
+- Automatically exclude and remove any ticket from `price_watches` whose departure time (`depart_at`) is equal to or less than 48 hours away (`web check-in window`), while retaining raw audit rows in `transaction_report_rows`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\importer.mjs`:
+  - Added `MIN_WATCH_LEAD_MS` (`48 hours`) so `importTransactionReportCsv()` deletes existing watches inside the 48-hour window and skips enrolling journeys with `departAt <= now + 48h`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - Updated `GET /api/v1/price-watches` and `GET /api/v1/pnr-watches` to automatically prune (`DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'`) and filter `depart_at > NOW() + INTERVAL '48 hours'`.
+- Neon DB & Verification:
+  - Removed `21` tickets departing within `<= 48h` (leaving `34` watches total, `25` `active`, earliest remaining watch `N7816Y CCU->JAI` on `2026-12-22 08:35 IST`).
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 4.52s`).

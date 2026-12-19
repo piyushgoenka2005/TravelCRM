@@ -397,8 +397,13 @@ export async function importTransactionReportCsv(client, csvText, sourceFile = "
       byPnr.get(pnr).push(r);
     }
 
+    const MIN_WATCH_LEAD_MS = 48 * 3600 * 1000;
     const now = new Date();
+    const watchCutoffMs = now.getTime() + MIN_WATCH_LEAD_MS;
     let watchUpserts = 0;
+
+    // Web check-in opens at 48 hours before departure; drop any watches inside that window.
+    await client.query("DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'");
 
     for (const [pnr, group] of byPnr.entries()) {
       const latest = group[group.length - 1];
@@ -426,6 +431,9 @@ export async function importTransactionReportCsv(client, csvText, sourceFile = "
 
       for (let jIdx = 0; jIdx < journeys.length; jIdx++) {
         const j = journeys[jIdx];
+        if (j.departAt.getTime() <= watchCutoffMs) {
+          continue;
+        }
         const watchId = `${pnr}_${jIdx}`;
         let status = "active";
         if (netPaidInr <= 0) {
