@@ -1,4 +1,7 @@
-import { getPool } from "./db.mjs";
+import crypto from "node:crypto";
+import { decryptSecret, encryptSecret, getPool, maskProxyUrl } from "./db.mjs";
+import { indigoConnector } from "./indigoConnector.mjs";
+import { CircuitOpenError, PortalSessionExpiredError, indigoGuard } from "./indigoGuard.mjs";
 import { ensureSchema, importTransactionReportCsv } from "./importer.mjs";
 
 const DEFAULT_TENANT = {
@@ -24,6 +27,36 @@ async function readJsonBody(req) {
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   return raw ? JSON.parse(raw) : {};
+}
+
+function mapConnectorRow(r) {
+  const rawProxy = r.encrypted_proxy_url ? decryptSecret(r.encrypted_proxy_url) : "";
+  return {
+    id: r.id,
+    vendor_code: r.vendor_code,
+    tenant_id: r.tenant_id,
+    account_role: r.account_role,
+    login_id: r.login_id,
+    otp_email_id: r.otp_email_id,
+    imap_auto_otp: false,
+    has_proxy: Boolean(rawProxy),
+    proxy_masked: maskProxyUrl(rawProxy),
+    otp_challenge_id: r.otp_challenge_id,
+    otp_challenge_expires_at:
+      r.otp_challenge_expires_at instanceof Date
+        ? r.otp_challenge_expires_at.toISOString()
+        : r.otp_challenge_expires_at,
+    last_keepalive_at:
+      r.last_keepalive_at instanceof Date
+        ? r.last_keepalive_at.toISOString()
+        : r.last_keepalive_at,
+    status: r.status,
+    last_error: r.last_error,
+    last_verified_at:
+      r.last_verified_at instanceof Date
+        ? r.last_verified_at.toISOString()
+        : r.last_verified_at,
+  };
 }
 
 function mapWatchRow(r) {
@@ -100,7 +133,271 @@ export async function handleApiRequest(req, res) {
     }
 
     if (method === "GET" && pathname === "/api/v1/connectors") {
-      return sendJson(res, 200, []);
+      const list = await withDb(async (c) => {
+        const resConn = await c.query(
+          "SELECT * FROM vendor_connections WHERE account_role = 'search_pricing' ORDER BY updated_at DESC"
+        );
+        return resConn.rows.map(mapConnectorRow);
+      });
+      return sendJson(res, 200, list);
+    }
+
+    if (method === "GET" && pathname === "/api/v1/connectors/indigo/guard-status") {
+      return sendJson(res, 200, {
+        session_partition: "persist:search_pricing",
+        home_url: "https://access.goindigo.in/",
+        manage_booking_url: "https://www.goindigo.in/edit-booking.html",
+        whitelisted_origins: [],
+        otp_timeout_seconds: 180,
+        status: indigoGuard.circuitBreaker.state === "open" ? "rate_limited" : "idle",
+        status_message: indigoGuard.circuitBreaker.lastReason,
+        rate_limiter: {
+          ...indigoGuard.rateLimiter.snapshot(),
+          cooldown_remaining_ms: indigoGuard.circuitBreaker.remainingMs(),
+        },
+        circuit_breaker: indigoGuard.circuitBreaker.snapshot(),
+        recent_captured_count: indigoGuard.liveRuntimeHeaders.size,
+        recent_events: [],
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/connectors/indigo/reset-cooldown") {
+      indigoGuard.circuitBreaker.resetManual();
+      return sendJson(res, 200, {
+        status: "idle",
+        circuit_breaker: indigoGuard.circuitBreaker.snapshot(),
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/v1/connectors/indigo/connect") {
+      const body = await readJsonBody(req);
+      const loginId = String(body.login_id || "").trim();
+      const password = String(body.password || "");
+      const otpEmail = String(body.otp_email_id || "").trim().toLowerCase();
+      const proxyUrl = String(body.proxy_url || "").trim();
+      if (!loginId || !password || !otpEmail) {
+        return sendJson(res, 400, { detail: "Login ID, Password, and Gmail Address are required." });
+      }
+
+      const existing = await withDb(async (c) => {
+        const resEx = await c.query(
+          "SELECT * FROM vendor_connections WHERE account_role = 'search_pricing'"
+        );
+        return resEx.rows[0] || null;
+      });
+      const prevSession = existing?.encrypted_session_data
+        ? decryptSecret(existing.encrypted_session_data)
+        : null;
+      const connId = existing?.id || crypto.randomUUID().slice(0, 12);
+
+      const encPass = encryptSecret(password);
+      const encProxy = proxyUrl ? encryptSecret(proxyUrl) : null;
+
+      await withDb((c) =>
+        c.query(
+          `
+          INSERT INTO vendor_connections (
+            id, tenant_id, vendor_code, account_role, login_id,
+            encrypted_password, otp_email_id, encrypted_proxy_url, status, last_error
+          ) VALUES ($1, 'default_agency', 'indigo', 'search_pricing', $2, $3, $4, $5, 'awaiting_otp', NULL)
+          ON CONFLICT (account_role) DO UPDATE SET
+            login_id = EXCLUDED.login_id,
+            encrypted_password = EXCLUDED.encrypted_password,
+            otp_email_id = EXCLUDED.otp_email_id,
+            encrypted_proxy_url = COALESCE(EXCLUDED.encrypted_proxy_url, vendor_connections.encrypted_proxy_url),
+            last_error = NULL,
+            updated_at = NOW()
+          `,
+          [connId, loginId, encPass, otpEmail, encProxy]
+        )
+      );
+
+      try {
+        const result = await indigoConnector.startLogin({
+          loginId,
+          password,
+          otpEmail,
+          proxyUrl,
+          savedSessionJson: prevSession,
+        });
+
+        const updated = await withDb(async (c) => {
+          if (result.status === "connected") {
+            const encSess = encryptSecret(result.sessionData);
+            const r = await c.query(
+              `
+              UPDATE vendor_connections
+              SET status = 'connected',
+                  encrypted_session_data = $1,
+                  otp_challenge_id = NULL,
+                  otp_challenge_expires_at = NULL,
+                  last_verified_at = NOW(),
+                  last_error = NULL,
+                  updated_at = NOW()
+              WHERE account_role = 'search_pricing'
+              RETURNING *
+              `,
+              [encSess]
+            );
+            return mapConnectorRow(r.rows[0]);
+          }
+          const r = await c.query(
+            `
+            UPDATE vendor_connections
+            SET status = 'awaiting_otp',
+                otp_challenge_id = $1,
+                otp_challenge_expires_at = $2,
+                last_error = NULL,
+                updated_at = NOW()
+            WHERE account_role = 'search_pricing'
+            RETURNING *
+            `,
+            [result.challengeId || null, result.expiresAt || null]
+          );
+          return mapConnectorRow(r.rows[0]);
+        });
+        return sendJson(res, 200, updated);
+      } catch (err) {
+        if (err instanceof CircuitOpenError) {
+          return sendJson(res, 429, { detail: err.message });
+        }
+        const msg = err instanceof Error ? err.message : "IndiGo login failed.";
+        await withDb((c) =>
+          c.query(
+            "UPDATE vendor_connections SET status = 'error', last_error = $1, updated_at = NOW() WHERE account_role = 'search_pricing'",
+            [msg]
+          )
+        );
+        return sendJson(res, 400, { detail: msg });
+      }
+    }
+
+    if (method === "POST" && pathname === "/api/v1/connectors/indigo/verify-otp") {
+      const body = await readJsonBody(req);
+      const otpCode = String(body.otp_code || "").trim();
+      if (!otpCode) {
+        return sendJson(res, 400, { detail: "OTP code is required." });
+      }
+      try {
+        const verified = await indigoConnector.verifyOtp({ otpCode });
+        const encSess = encryptSecret(verified.sessionData);
+        const updated = await withDb(async (c) => {
+          const r = await c.query(
+            `
+            UPDATE vendor_connections
+            SET status = 'connected',
+                encrypted_session_data = $1,
+                otp_challenge_id = NULL,
+                otp_challenge_expires_at = NULL,
+                last_verified_at = NOW(),
+                last_error = NULL,
+                updated_at = NOW()
+            WHERE account_role = 'search_pricing'
+            RETURNING *
+            `,
+            [encSess]
+          );
+          return mapConnectorRow(r.rows[0]);
+        });
+        return sendJson(res, 200, updated);
+      } catch (err) {
+        if (err instanceof CircuitOpenError) {
+          return sendJson(res, 429, { detail: err.message });
+        }
+        const msg = err instanceof Error ? err.message : "OTP verification failed.";
+        return sendJson(res, 400, { detail: msg });
+      }
+    }
+
+    if (method === "POST" && pathname === "/api/v1/connectors/indigo/retrigger-otp") {
+      try {
+        const retried = await indigoConnector.retriggerOtp();
+        const updated = await withDb(async (c) => {
+          const r = await c.query(
+            `
+            UPDATE vendor_connections
+            SET status = 'awaiting_otp',
+                otp_challenge_id = $1,
+                otp_challenge_expires_at = $2,
+                last_error = NULL,
+                updated_at = NOW()
+            WHERE account_role = 'search_pricing'
+            RETURNING *
+            `,
+            [retried.challengeId || null, retried.expiresAt || null]
+          );
+          return mapConnectorRow(r.rows[0]);
+        });
+        return sendJson(res, 200, updated);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not resend OTP.";
+        return sendJson(res, 400, { detail: msg });
+      }
+    }
+
+    if (method === "POST" && pathname === "/api/v1/search/flights") {
+      const body = await readJsonBody(req);
+      const conn = await withDb(async (c) => {
+        const r = await c.query(
+          "SELECT * FROM vendor_connections WHERE account_role = 'search_pricing'"
+        );
+        return r.rows[0] || null;
+      });
+      if (!conn || conn.status !== "connected") {
+        return sendJson(res, 409, {
+          detail: "Connect your IndiGo Search Account in Suppliers before searching fares.",
+        });
+      }
+      const proxyUrl = conn.encrypted_proxy_url ? decryptSecret(conn.encrypted_proxy_url) : "";
+      const savedSessionJson = conn.encrypted_session_data
+        ? decryptSecret(conn.encrypted_session_data)
+        : null;
+
+      try {
+        const results = await indigoConnector.searchFlights({
+          origin: body.origin,
+          destination: body.destination,
+          travelDate: body.travel_date,
+          cabin: body.cabin || "Economy",
+          corporateCode: body.corporate_code || null,
+          passengerCount: 1,
+          proxyUrl,
+          savedSessionJson,
+        });
+        return sendJson(res, 200, {
+          vendor_statuses: [
+            {
+              vendor_code: "indigo",
+              vendor_name: "IndiGo Search Portal",
+              status: "ok",
+              result_count: results.length,
+            },
+          ],
+          results,
+        });
+      } catch (err) {
+        if (err instanceof PortalSessionExpiredError) {
+          await withDb((c) =>
+            c.query(
+              "UPDATE vendor_connections SET status = 'awaiting_otp', last_error = $1, updated_at = NOW() WHERE account_role = 'search_pricing'",
+              [err.message]
+            )
+          );
+          return sendJson(res, 409, {
+            otp_required: true,
+            account_role: "search_pricing",
+            otp_email_id: conn.otp_email_id,
+            login_id: conn.login_id,
+            detail: err.message,
+          });
+        }
+        if (err instanceof CircuitOpenError) {
+          return sendJson(res, 429, { detail: err.message });
+        }
+        return sendJson(res, 502, {
+          detail: err instanceof Error ? err.message : "IndiGo flight search failed.",
+        });
+      }
     }
 
     if (method === "GET" && pathname === "/api/v1/connectors/indigo/report-inbox") {
@@ -272,7 +569,7 @@ export async function handleApiRequest(req, res) {
     }
 
     return sendJson(res, 501, {
-      detail: "This action requires a live IndiGo search worker, which is not yet configured.",
+      detail: "Price Watch scheduler endpoint not yet enabled on this endpoint.",
     });
   } catch (err) {
     console.error("[Neon API Error]", err);

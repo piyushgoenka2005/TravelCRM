@@ -267,6 +267,26 @@ export async function ensureSchema(client) {
     CREATE INDEX IF NOT EXISTS idx_pw_pnr ON price_watches (pnr);
     CREATE INDEX IF NOT EXISTS idx_pw_status ON price_watches (status);
     CREATE INDEX IF NOT EXISTS idx_pw_route_dep ON price_watches (origin, destination, depart_at);
+
+    CREATE TABLE IF NOT EXISTS vendor_connections (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL DEFAULT 'default_agency',
+      vendor_code TEXT NOT NULL DEFAULT 'indigo',
+      account_role TEXT NOT NULL UNIQUE,
+      login_id TEXT NOT NULL,
+      encrypted_password TEXT NOT NULL,
+      otp_email_id TEXT NOT NULL DEFAULT '',
+      encrypted_proxy_url TEXT,
+      encrypted_session_data TEXT,
+      otp_challenge_id TEXT,
+      otp_challenge_expires_at TIMESTAMPTZ,
+      last_keepalive_at TIMESTAMPTZ,
+      status TEXT NOT NULL DEFAULT 'awaiting_otp',
+      last_error TEXT,
+      last_verified_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `);
 }
 

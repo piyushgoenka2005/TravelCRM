@@ -1264,3 +1264,48 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
 - Verification:
   - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 3.53s`).
   - Live HTTP probe against `vite --port 5179` connected to Neon: `/api/v1/health` returned `neon_postgres`, `/api/v1/price-watches` returned `55` watches (`32` active, first card `HYFQSP 6E-6393 BOM->JAI booked_amount=863700`), and `/api/v1/pnr-watches` returned `25` home items.
+
+## Iteration 58 — Implement Node + Playwright IndiGo Connector with Manual OTP Flow & Anti-Block Guard
+
+### Last update
+
+`2026-12-19 23:58 IST` · Commit: `pending-manual-commit` — `Add Playwright IndiGo connector backend with manual OTP dialog and anti-block guard`
+
+### Expected change and Functioning
+
+- Build a clean backend script in Node + `playwright-core` for the secondary IndiGo search account (`search_pricing`) using system Google Chrome, stealth in-page fetch/XHR interception (no CDP debugger), cold Akamai settle, single-flight login lock, manual OTP entry from the UI dialog box, circuit breaker (`403`/`429` exponential cooldown), and encrypted credential/session storage in Neon PostgreSQL (`vendor_connections`).
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\package.json` & `package-lock.json`: added `playwright-core`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\db.mjs`: added AES-256-GCM `encryptSecret` / `decryptSecret`, `getEnv`, and `maskProxyUrl`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\importer.mjs`: added `vendor_connections` PostgreSQL schema inside `ensureSchema`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoGuard.mjs`: added `INDIGO_WHITELISTED_ORIGINS`, `CircuitBreaker` (`5m -> 15m -> 30m`), `SerializedRateLimiter` (`concurrency = 1`, `LIVE_USER` priority, cooldown jitter), `SingleFlightLock`, and sanitized `fetchInPage` template persistence with in-memory runtime headers guard.
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`: implemented Playwright persistent Chrome connector (`channel: "chrome"`, `.playwright_profiles/search_pricing`), Akamai cookie recovery + SPA redirect recovery (`gotoResilient`), `startLogin`, `verifyOtp` (single & split-digit OTP inputs), `retriggerOtp`, and `searchFlights` (`fetchInPage` priority + UI capture fallback).
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs` & `c:\Users\goenk\Desktop\Travelcrm\src\pages\ConnectorsPage.tsx`: wired `GET /api/v1/connectors`, `POST /api/v1/connectors/indigo/connect`, `POST /api/v1/connectors/indigo/verify-otp`, `POST /api/v1/connectors/indigo/retrigger-otp`, `POST /api/v1/search/flights`, `GET /api/v1/connectors/indigo/guard-status`, and `POST /api/v1/connectors/indigo/reset-cooldown`, clearing stale local demo state once DB connectors respond.
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 8.86s`).
+  - Live verification against Neon (`vite --port 5179`): `Encrypt roundtrip: OK`, `/api/v1/health` OK, `/api/v1/connectors` `0` (table created & queried cleanly), `/api/v1/connectors/indigo/guard-status` `persist:search_pricing status=idle`, `/api/v1/price-watches` `total=55 active=32`.
+
+## Iteration 59 — Fix Partner Login false-positive auth check, remove Chrome --no-sandbox banner, and surface profile lock cleanly
+
+### Last update
+
+`2026-12-20 00:08 IST` · Commit: `pending-manual-commit` — `Fix IndiGo Partner Login detection and remove Chrome --no-sandbox flag`
+
+### Expected change and Functioning
+
+- Prevent `isPortalAuthenticated()` from falsely matching the logged-out placeholder header `"Agent Bal ₹0"` behind the Partner Login modal so Playwright actually types `User Id` and `Password` and pauses at the OTP dialog.
+- Launch Chrome with `chromiumSandbox: true` and `ignoreDefaultArgs: ["--enable-automation", "--no-sandbox"]` to eliminate the `--no-sandbox` warning bar.
+- Surface `ProcessSingleton` profile-lock errors clearly instead of falling back to unbundled Chromium.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Updated `isPortalAuthenticated()` to immediately return `false` when any login or OTP input is visible, and removed the bare `/Agent Bal/i` match in favor of `Fund Upload` / `View GST Invoice` / `My profile` / `Log out` / non-anonymous JWT.
+  - Enabled `chromiumSandbox: true` + `ignoreDefaultArgs: ["--enable-automation", "--no-sandbox"]` and waited explicitly for enabled `:not([disabled])` Login buttons after credential entry.
+  - Added clear error handling when an older Chrome instance holds `.playwright_profiles/search_pricing`.
+- Neon `vendor_connections`: reset the false `connected` row on `IND137094` back to `awaiting_otp` (`encrypted_session_data = NULL`) so the UI prompts properly on retry.
+- Verification:
+  - Verified Chrome launch (`chromiumSandbox: true`, `ignoreDefaultArgs: ["--enable-automation", "--no-sandbox"]`) on `https://access.goindigo.in/?linkNav=partner-login_header` (`User Id: true | Enter Password: true | Login btn: true`).
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 3.30s`).

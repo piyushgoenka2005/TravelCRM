@@ -87,6 +87,7 @@ export function ConnectorsPage() {
       const portal = await listConnectors();
       const remoteSearch = portal.filter((c) => c.account_role === "search_pricing");
       if (remoteSearch.length > 0) {
+        saveLocalConnector(null);
         setConnectors(remoteSearch);
       } else {
         const local = loadLocalConnector();
