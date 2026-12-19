@@ -65,8 +65,10 @@ export function PriceWatchCard({
           ? { label: "Cancelled", cls: "bg-slate-200 text-slate-600" }
           : watch.status === "changed"
             ? { label: "Itinerary Changed", cls: "bg-amber-100 text-amber-800" }
-            : watch.status === "flown"
-              ? { label: "Flown", cls: "bg-slate-100 text-slate-500" }
+          : watch.status === "flown"
+            ? { label: "Flown", cls: "bg-slate-100 text-slate-500" }
+            : watch.status === "ancillary_only"
+              ? { label: "Fee / Add-on Only", cls: "bg-amber-50 text-amber-700" }
               : { label: "Active", cls: "bg-indigo-50 text-[#5B4CE4]" };
 
   return (

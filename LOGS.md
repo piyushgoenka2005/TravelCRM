@@ -1221,3 +1221,46 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
   - Replaced the inline credential form and separate OTP modal with a unified 2-step right-hand slide-over sidebar (`drawerStep: "credentials" | "otp"`), persisting verified frontend demo state cleanly in `localStorage` (`tw_indigo_search_connector`) when no backend is active.
 - Verification:
   - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 14.46s`).
+
+## Iteration 56 — Push Dec 17 IndiGo Transaction Report into Neon PostgreSQL
+
+### Last update
+
+`2026-12-19 23:24 IST` · Commit: `pending-manual-commit` — `Add Neon PostgreSQL transaction report importer and push Dec 17 active PNRs`
+
+### Expected change and Functioning
+
+- Connect to Neon PostgreSQL using `DATABASE_URL` in `.env`.
+- Create normalized `transaction_report_rows` and `price_watches` tables and idempotently import `TransactionReport_All_17Dec2026_17Dec2026_20261218181746.csv`.
+- Handle hold/approval pairs, booking splits (`XEVCYG` -> `NHYKGK`), same-day connecting flights vs round-trips, refund/cancellation rows, and ancillary-only rows accurately.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\package.json` & `package-lock.json`: added `pg` PostgreSQL client dependency.
+- `c:\Users\goenk\Desktop\Travelcrm\.env.example`: added commented `DATABASE_URL` template alongside `VITE_API_BASE_URL`.
+- `c:\Users\goenk\Desktop\Travelcrm\scripts\import_transaction_report.mjs`: added idempotent Node CSV-to-Neon importer creating `transaction_report_rows` and `price_watches` schemas and normalizing IndiGo Transaction Reports into per-journey watches.
+- Neon DB verification (`node scripts\import_transaction_report.mjs TransactionReport_All_17Dec2026_17Dec2026_20261218181746.csv`):
+  - `transaction_report_rows`: **60** rows (`48` unique PNRs).
+  - `price_watches`: **55** normalized journeys (`32` `active`, `8` `flown`, `8` `cancelled`, `7` `ancillary_only`).
+- Build verification: `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 3.62s`).
+
+## Iteration 57 — Serve live Neon PostgreSQL Price Watch data in Vite frontend
+
+### Last update
+
+`2026-12-19 23:35 IST` · Commit: `pending-manual-commit` — `Wire live Neon PostgreSQL API middleware for Price Watch and Home views`
+
+### Expected change and Functioning
+
+- Connect the Vite dev server directly to Neon PostgreSQL via lightweight Node middleware so `/bookings/price-watch` and `/` display live database records from `price_watches` and support Pause/Resume, Resolve, Delete, and live CSV Transaction Report imports.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\db.mjs`: shared `pg.Pool` loader reading `DATABASE_URL` from `process.env` or `.env`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\importer.mjs` & `c:\Users\goenk\Desktop\Travelcrm\scripts\import_transaction_report.mjs`: extracted shared schema initialization (`ensureSchema`) and CSV parser/upsert helper (`importTransactionReportCsv`) so both CLI imports and UI uploads share one code path.
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`: implemented `/api/v1/health`, `/api/v1/price-watches`, `/api/v1/price-watches/:id/status`, `/api/v1/price-watches/:id`, `/api/v1/price-watches/:id/snapshots`, `/api/v1/pnr-watches`, `/api/v1/connectors/indigo/import-transaction-report`, and safe JSON defaults for `/api/v1/alerts`, `/api/v1/jobs`, `/api/v1/connectors`, and `/api/v1/connectors/indigo/report-inbox`.
+- `c:\Users\goenk\Desktop\Travelcrm\vite.config.ts` & `c:\Users\goenk\Desktop\Travelcrm\tsconfig.node.json`: mounted `neonApiPlugin` middleware for `/api/` routes and enabled `allowJs` for strict `tsc -b` checks.
+- `c:\Users\goenk\Desktop\Travelcrm\src\lib\api.ts`, `src\components\PriceWatchCard.tsx`, & `src\pages\PriceWatchPage.tsx`: added `"ancillary_only"` watch status support (`Fee / Add-on Only` badge) and passed uploaded CSV filenames to the importer endpoint.
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 3.53s`).
+  - Live HTTP probe against `vite --port 5179` connected to Neon: `/api/v1/health` returned `neon_postgres`, `/api/v1/price-watches` returned `55` watches (`32` active, first card `HYFQSP 6E-6393 BOM->JAI booked_amount=863700`), and `/api/v1/pnr-watches` returned `25` home items.

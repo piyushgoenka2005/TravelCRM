@@ -260,7 +260,7 @@ export function PriceWatchPage() {
     setError(null);
     setStatusMessage(null);
     try {
-      const res = await importTransactionReport(await file.text());
+      const res = await importTransactionReport(await file.text(), file.name);
       setStatusMessage(describePnrReportSync(res, `Imported ${file.name}`));
       await refresh();
     } catch (err) {

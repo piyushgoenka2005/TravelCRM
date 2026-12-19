@@ -316,16 +316,16 @@ export async function getReportInboxStatus(): Promise<ReportInboxStatus | null> 
   return fetchJsonOrFallback(`${API_BASE}/connectors/indigo/report-inbox`, null);
 }
 
-export async function importTransactionReport(csvText: string): Promise<PnrReportSyncResult> {
+export async function importTransactionReport(
+  csvText: string,
+  fileName?: string
+): Promise<PnrReportSyncResult> {
   const res = await fetch(`${API_BASE}/connectors/indigo/import-transaction-report`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ csv_text: csvText }),
+    body: JSON.stringify({ csv_text: csvText, file_name: fileName }),
   });
-  if (!res.ok || !isJsonResponse(res)) {
-    throw new Error(await readErrorMessage(res, "Transaction Report import failed"));
-  }
-  return res.json();
+  return parseJsonOrThrow(res, "Transaction Report import failed");
 }
 
 export function describePnrReportSync(res: PnrReportSyncResult, source: string): string {
@@ -587,7 +587,15 @@ export interface SaaSPriceWatchItem {
   reviewed_at?: string | null;
   booked_amount: number;
   currency: string;
-  status: "active" | "price_dropped" | "failing" | "paused" | "cancelled" | "changed" | "flown";
+  status:
+    | "active"
+    | "price_dropped"
+    | "failing"
+    | "paused"
+    | "cancelled"
+    | "changed"
+    | "flown"
+    | "ancillary_only";
   current_amount: number | null;
   price_delta: number | null;
   last_checked_at: string | null;
