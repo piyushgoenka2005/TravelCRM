@@ -1200,3 +1200,24 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
   - Placed the `IndiGo Search Account` card in the first slot of a `sm:grid-cols-2 lg:grid-cols-4` 4-column grid with compact vertical card layout.
 - Verification:
   - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 5.93s`).
+
+## Iteration 55 — Convert IndiGo connection & OTP verification into right-side slide-over sidebar
+
+### Last update
+
+`2026-12-19 14:45 IST` · Commit: `pending-push` — `Move IndiGo credentials and OTP verification into right-side drawer`
+
+### Expected change and Functioning
+
+- Clicking `Connect IndiGo` (or `Update Credentials` / `Enter OTP`) opens a slide-over sidebar from the right instead of rendering an inline form below the 4-column card grid.
+- Step 1 collects IndiGo Login ID, Password, Gmail Address (OTP Recipient), optional Gmail App Password (for Auto-OTP), and optional Sticky Proxy URL, then submits `Save & Verify via OTP`.
+- Step 2 transitions inside the same right-side drawer to OTP entry (`Verify & Continue`, countdown timer, Resend OTP, Back) and completes the frontend connection state cleanly even without a running backend.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\src\lib\api.ts`:
+  - Exported `BackendUnavailableError` and threw it cleanly when API endpoints return `404`/HTML fallback or network failure so interactive UI flows can handle frontend-only preview mode cleanly.
+- `c:\Users\goenk\Desktop\Travelcrm\src\pages\ConnectorsPage.tsx`:
+  - Replaced the inline credential form and separate OTP modal with a unified 2-step right-hand slide-over sidebar (`drawerStep: "credentials" | "otp"`), persisting verified frontend demo state cleanly in `localStorage` (`tw_indigo_search_connector`) when no backend is active.
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 14.46s`).

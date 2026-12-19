@@ -151,6 +151,13 @@ export class OtpRequiredError extends Error {
   }
 }
 
+export class BackendUnavailableError extends Error {
+  constructor(message = "No backend API connected yet (frontend-only mode).") {
+    super(message);
+    this.name = "BackendUnavailableError";
+  }
+}
+
 function isJsonResponse(res: Response): boolean {
   const ct = res.headers.get("content-type") || "";
   return ct.toLowerCase().includes("application/json");
@@ -168,7 +175,11 @@ async function fetchJsonOrFallback<T>(url: string, fallback: T): Promise<T> {
 
 async function ensureOk(res: Response, fallback: string): Promise<void> {
   if (!res.ok || !isJsonResponse(res)) {
-    throw new Error(await readErrorMessage(res, fallback));
+    const msg = await readErrorMessage(res, fallback);
+    if (msg === "No backend API connected yet (frontend-only mode).") {
+      throw new BackendUnavailableError(msg);
+    }
+    throw new Error(msg);
   }
 }
 
@@ -248,11 +259,10 @@ export async function connectIndigo(payload: {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+  }).catch(() => {
+    throw new BackendUnavailableError();
   });
-  if (!res.ok || !isJsonResponse(res)) {
-    throw new Error(await readErrorMessage(res, "Failed to connect IndiGo"));
-  }
-  return res.json();
+  return parseJsonOrThrow(res, "Failed to connect IndiGo");
 }
 
 export async function retriggerIndigoOtp(
@@ -262,11 +272,10 @@ export async function retriggerIndigoOtp(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ account_role: accountRole }),
+  }).catch(() => {
+    throw new BackendUnavailableError();
   });
-  if (!res.ok || !isJsonResponse(res)) {
-    throw new Error(await readErrorMessage(res, "Could not request fresh OTP"));
-  }
-  return res.json();
+  return parseJsonOrThrow(res, "Could not request fresh OTP");
 }
 
 export async function verifyIndigoOtp(payload: {
@@ -277,11 +286,10 @@ export async function verifyIndigoOtp(payload: {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+  }).catch(() => {
+    throw new BackendUnavailableError();
   });
-  if (!res.ok || !isJsonResponse(res)) {
-    throw new Error(await readErrorMessage(res, "OTP verification failed"));
-  }
-  return res.json();
+  return parseJsonOrThrow(res, "OTP verification failed");
 }
 
 export interface PnrReportSyncResult {

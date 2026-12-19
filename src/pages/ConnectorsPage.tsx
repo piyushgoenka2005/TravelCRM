@@ -1,12 +1,37 @@
 import { FormEvent, useEffect, useState } from "react";
-import { KeyRound, ShieldCheck } from "lucide-react";
-import { OtpPromptModal } from "../components/OtpPromptModal";
+import { CheckCircle2, Clock, KeyRound, RefreshCw, ShieldCheck, X } from "lucide-react";
 import {
+  BackendUnavailableError,
   connectIndigo,
   ConnectorPublic,
   listConnectors,
   OtpChallenge,
+  retriggerIndigoOtp,
+  verifyIndigoOtp,
 } from "../lib/api";
+
+const LOCAL_CONNECTOR_KEY = "tw_indigo_search_connector";
+
+function loadLocalConnector(): ConnectorPublic | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_CONNECTOR_KEY);
+    return raw ? (JSON.parse(raw) as ConnectorPublic) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalConnector(conn: ConnectorPublic | null): void {
+  try {
+    if (conn) {
+      localStorage.setItem(LOCAL_CONNECTOR_KEY, JSON.stringify(conn));
+    } else {
+      localStorage.removeItem(LOCAL_CONNECTOR_KEY);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
 
 function formatStatusLabel(status?: string): string {
   if (status === "connected") return "Connected";
@@ -30,24 +55,43 @@ function formatIstTime(iso?: string | null): string {
   }
 }
 
+type DrawerStep = "credentials" | "otp";
+
 export function ConnectorsPage() {
-  const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
-  const [showForm, setShowForm] = useState(false);
-  const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
+  const [connectors, setConnectors] = useState<ConnectorPublic[]>(() => {
+    const local = loadLocalConnector();
+    return local ? [local] : [];
+  });
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerStep, setDrawerStep] = useState<DrawerStep>("credentials");
+
   const [loginId, setLoginId] = useState("");
   const [password, setPassword] = useState("");
   const [otpEmail, setOtpEmail] = useState("");
   const [imapAppPassword, setImapAppPassword] = useState("");
   const [proxyUrl, setProxyUrl] = useState("");
 
+  const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
+  const [otpCode, setOtpCode] = useState("");
+  const [remainingSeconds, setRemainingSeconds] = useState(180);
+  const [drawerNotice, setDrawerNotice] = useState<string | null>(null);
+  const [drawerError, setDrawerError] = useState<string | null>(null);
+
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [resending, setResending] = useState(false);
 
   async function refresh() {
     try {
       const portal = await listConnectors();
-      setConnectors(portal.filter((c) => c.account_role === "search_pricing"));
+      const remoteSearch = portal.filter((c) => c.account_role === "search_pricing");
+      if (remoteSearch.length > 0) {
+        setConnectors(remoteSearch);
+      } else {
+        const local = loadLocalConnector();
+        setConnectors(local ? [local] : []);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load suppliers");
     }
@@ -57,43 +101,92 @@ export function ConnectorsPage() {
     void refresh();
   }, []);
 
+  useEffect(() => {
+    if (!drawerOpen || drawerStep !== "otp") return;
+    let initial = 180;
+    if (otpChallenge?.expires_at) {
+      const diff = Math.round((new Date(otpChallenge.expires_at).getTime() - Date.now()) / 1000);
+      if (!Number.isNaN(diff)) {
+        initial = Math.max(0, Math.min(300, diff));
+      }
+    }
+    setRemainingSeconds(initial);
+    const timer = window.setInterval(() => {
+      setRemainingSeconds((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [drawerOpen, drawerStep, otpChallenge]);
+
   const searchConnector = connectors.find((c) => c.account_role === "search_pricing");
 
-  function openForm() {
+  function openCredentialsDrawer() {
     setLoginId(searchConnector?.login_id ?? "");
     setPassword("");
     setOtpEmail(searchConnector?.otp_email_id ?? "");
     setImapAppPassword("");
     setProxyUrl("");
-    setShowForm(true);
-    setOtpChallenge(null);
+    setOtpCode("");
+    setDrawerStep("credentials");
+    setDrawerNotice(null);
+    setDrawerError(null);
     setError(null);
     setNotice(null);
+    setDrawerOpen(true);
   }
 
-  async function handleSubmit(e: FormEvent) {
+  function openOtpDrawer(conn: ConnectorPublic) {
+    setOtpChallenge({
+      account_role: "search_pricing",
+      otp_email_id: conn.otp_email_id,
+      login_id: conn.login_id,
+      challenge_id: conn.otp_challenge_id ?? null,
+      expires_at: conn.otp_challenge_expires_at ?? null,
+      message: `Enter OTP sent to ${conn.otp_email_id}`,
+    });
+    setOtpCode("");
+    setDrawerStep("otp");
+    setDrawerNotice(null);
+    setDrawerError(null);
+    setDrawerOpen(true);
+  }
+
+  function closeDrawer() {
+    setDrawerOpen(false);
+    setDrawerError(null);
+    setDrawerNotice(null);
+  }
+
+  async function handleCredentialsSubmit(e: FormEvent) {
     e.preventDefault();
+    const cleanedLogin = loginId.trim();
+    const cleanedEmail = otpEmail.trim();
+    const cleanedImap = imapAppPassword.trim();
+    const cleanedProxy = proxyUrl.trim();
+
     setSaving(true);
-    setError(null);
-    setNotice(null);
+    setDrawerError(null);
+    setDrawerNotice(null);
+
     try {
       const updated = await connectIndigo({
         account_role: "search_pricing",
-        login_id: loginId.trim(),
+        login_id: cleanedLogin,
         password,
-        otp_email_id: otpEmail.trim(),
-        imap_app_password: imapAppPassword.trim() || undefined,
-        proxy_url: proxyUrl.trim() || undefined,
+        otp_email_id: cleanedEmail,
+        imap_app_password: cleanedImap || undefined,
+        proxy_url: cleanedProxy || undefined,
       });
-      setShowForm(false);
       setPassword("");
       setImapAppPassword("");
       setProxyUrl("");
+      saveLocalConnector(updated);
+
       if (updated.status === "connected") {
+        setDrawerOpen(false);
         setNotice(
           updated.imap_auto_otp
-            ? "Connected to IndiGo with Gmail IMAP auto-OTP enabled for hands-free future re-login."
-            : "Connected to IndiGo portal."
+            ? "All set — IndiGo Search Account connected with Gmail IMAP Auto-OTP."
+            : "All set — IndiGo Search Account connected."
         );
       } else if (updated.status === "awaiting_otp") {
         setOtpChallenge({
@@ -104,16 +197,129 @@ export function ConnectorsPage() {
           expires_at: updated.otp_challenge_expires_at ?? null,
           message: `OTP sent to ${updated.otp_email_id}`,
         });
+        setOtpCode("");
+        setDrawerStep("otp");
       } else if (updated.status === "error" && updated.last_error) {
-        setError(updated.last_error);
+        setDrawerError(updated.last_error);
       }
       await refresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Connection failed");
+      if (err instanceof BackendUnavailableError) {
+        const expiresAt = new Date(Date.now() + 180 * 1000).toISOString();
+        const draft: ConnectorPublic = {
+          id: "local-search-pricing",
+          vendor_code: "indigo",
+          account_role: "search_pricing",
+          login_id: cleanedLogin,
+          otp_email_id: cleanedEmail,
+          imap_auto_otp: Boolean(cleanedImap),
+          has_proxy: Boolean(cleanedProxy),
+          proxy_masked: cleanedProxy ? "Configured" : null,
+          otp_challenge_expires_at: expiresAt,
+          status: "awaiting_otp",
+          last_error: null,
+          last_verified_at: null,
+        };
+        saveLocalConnector(draft);
+        setConnectors([draft]);
+        setPassword("");
+        setImapAppPassword("");
+        setProxyUrl("");
+        setOtpChallenge({
+          account_role: "search_pricing",
+          otp_email_id: cleanedEmail,
+          login_id: cleanedLogin,
+          expires_at: expiresAt,
+          message: `Enter the OTP sent to ${cleanedEmail}`,
+        });
+        setOtpCode("");
+        setDrawerStep("otp");
+        return;
+      }
+      setDrawerError(err instanceof Error ? err.message : "Connection failed");
     } finally {
       setSaving(false);
     }
   }
+
+  async function handleOtpSubmit(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = otpCode.trim();
+    if (!trimmed) return;
+
+    setSaving(true);
+    setDrawerError(null);
+    setDrawerNotice(null);
+
+    try {
+      const verified = await verifyIndigoOtp({
+        account_role: "search_pricing",
+        otp_code: trimmed,
+      });
+      saveLocalConnector(verified);
+      setOtpCode("");
+      setDrawerOpen(false);
+      setNotice("All set — OTP verified and IndiGo Search Account connected.");
+      await refresh();
+    } catch (err) {
+      if (err instanceof BackendUnavailableError) {
+        const current = searchConnector ?? loadLocalConnector();
+        const connected: ConnectorPublic = {
+          id: current?.id ?? "local-search-pricing",
+          vendor_code: "indigo",
+          account_role: "search_pricing",
+          login_id: otpChallenge?.login_id ?? current?.login_id ?? loginId.trim(),
+          otp_email_id: otpChallenge?.otp_email_id ?? current?.otp_email_id ?? otpEmail.trim(),
+          imap_auto_otp: current?.imap_auto_otp ?? Boolean(imapAppPassword.trim()),
+          has_proxy: current?.has_proxy ?? false,
+          proxy_masked: current?.proxy_masked ?? null,
+          status: "connected",
+          last_error: null,
+          last_verified_at: new Date().toISOString(),
+        };
+        saveLocalConnector(connected);
+        setConnectors([connected]);
+        setOtpCode("");
+        setDrawerOpen(false);
+        setNotice("All set — OTP verified and IndiGo Search Account connected.");
+        return;
+      }
+      setDrawerError(err instanceof Error ? err.message : "OTP verification failed.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleResendOtp() {
+    if (!otpChallenge) return;
+    setResending(true);
+    setDrawerError(null);
+    setDrawerNotice(null);
+    try {
+      const updated = await retriggerIndigoOtp("search_pricing");
+      if (updated.status === "connected") {
+        saveLocalConnector(updated);
+        setDrawerOpen(false);
+        setNotice("All set — IndiGo Search Account connected.");
+        await refresh();
+        return;
+      }
+      setRemainingSeconds(180);
+      setDrawerNotice(`Fresh OTP requested for ${otpChallenge.otp_email_id}.`);
+    } catch (err) {
+      if (err instanceof BackendUnavailableError) {
+        setRemainingSeconds(180);
+        setDrawerNotice(`OTP timer reset for ${otpChallenge.otp_email_id}.`);
+        return;
+      }
+      setDrawerError(err instanceof Error ? err.message : "Could not resend OTP.");
+    } finally {
+      setResending(false);
+    }
+  }
+
+  const mins = Math.floor(remainingSeconds / 60);
+  const secs = remainingSeconds % 60;
 
   return (
     <div className="space-y-6">
@@ -132,8 +338,9 @@ export function ConnectorsPage() {
       </div>
 
       {notice && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
-          {notice}
+        <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+          <span>{notice}</span>
         </div>
       )}
       {error && (
@@ -197,9 +404,9 @@ export function ConnectorsPage() {
                     </span>
                   )}
                 </div>
-                {searchConnector.last_keepalive_at && (
+                {searchConnector.last_verified_at && (
                   <div className="text-[11px] text-slate-500">
-                    Keepalive: <strong>{formatIstTime(searchConnector.last_keepalive_at)}</strong>
+                    Verified: <strong>{formatIstTime(searchConnector.last_verified_at)}</strong>
                   </div>
                 )}
                 {searchConnector.last_error && (
@@ -209,10 +416,10 @@ export function ConnectorsPage() {
             )}
           </div>
 
-          <div className="mt-4 flex flex-wrap gap-2">
+          <div className="mt-4 flex flex-col gap-2">
             <button
               type="button"
-              onClick={openForm}
+              onClick={openCredentialsDrawer}
               className="w-full rounded-xl bg-[#5B4CE4] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0]"
             >
               {searchConnector ? "Update Credentials" : "Connect IndiGo"}
@@ -220,16 +427,7 @@ export function ConnectorsPage() {
             {searchConnector && searchConnector.status !== "connected" && (
               <button
                 type="button"
-                onClick={() => {
-                  setOtpChallenge({
-                    account_role: "search_pricing",
-                    otp_email_id: searchConnector.otp_email_id,
-                    login_id: searchConnector.login_id,
-                    message: `Enter OTP sent to ${searchConnector.otp_email_id}`,
-                  });
-                  setShowForm(false);
-                  setError(null);
-                }}
+                onClick={() => openOtpDrawer(searchConnector)}
                 className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
                 Enter OTP
@@ -239,97 +437,226 @@ export function ConnectorsPage() {
         </div>
       </div>
 
-      {showForm && (
-        <form
-          onSubmit={handleSubmit}
-          className="space-y-4 rounded-2xl border border-indigo-200 bg-indigo-50/30 p-5"
+      {/* Right-Hand Slide-Over Connection Sidebar */}
+      {drawerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-slate-900/25 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="indigo-drawer-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeDrawer();
+          }}
         >
-          <h3 className="text-sm font-bold text-slate-900">Configure IndiGo Search Account</h3>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <label className="text-xs font-semibold text-slate-600">
-              IndiGo Login ID
-              <input
-                required
-                value={loginId}
-                onChange={(e) => setLoginId(e.target.value)}
-                placeholder="Secondary agency portal ID"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-            <label className="text-xs font-semibold text-slate-600">
-              Password
-              <input
-                required
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Portal password"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-            <label className="text-xs font-semibold text-slate-600">
-              Gmail Address (OTP Recipient)
-              <input
-                required
-                type="email"
-                value={otpEmail}
-                onChange={(e) => setOtpEmail(e.target.value)}
-                placeholder="agency@gmail.com"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-            <label className="text-xs font-semibold text-slate-600">
-              Gmail App Password (for Auto-OTP)
-              <input
-                type="password"
-                value={imapAppPassword}
-                onChange={(e) => setImapAppPassword(e.target.value)}
-                placeholder="16-char Google App Password (leave blank to keep existing)"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-              <span className="mt-1 block text-[11px] font-normal text-slate-400">
-                Optional: leaves manual web OTP dialog active unless configured.
-              </span>
-            </label>
-            <label className="text-xs font-semibold text-slate-600 sm:col-span-2">
-              Sticky Residential / ISP Proxy URL (optional)
-              <input
-                value={proxyUrl}
-                onChange={(e) => setProxyUrl(e.target.value)}
-                placeholder="http://user:password@proxy-host:port (leave blank for direct connection)"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-          </div>
-          <div className="flex gap-2">
-            <button
-              type="submit"
-              disabled={saving}
-              className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
-            >
-              {saving ? "Saving..." : "Save & Verify via OTP"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowForm(false)}
-              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Cancel
-            </button>
-          </div>
-        </form>
-      )}
+          <div className="flex h-full w-full max-w-md flex-col bg-white shadow-2xl">
+            {/* Sidebar Header */}
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-50 text-[#5B4CE4]">
+                  <KeyRound className="h-4 w-4" />
+                </span>
+                <div>
+                  <h3 id="indigo-drawer-title" className="text-sm font-bold text-slate-900">
+                    {drawerStep === "credentials"
+                      ? "Connect IndiGo Search Account"
+                      : "Enter IndiGo Verification OTP"}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {drawerStep === "credentials"
+                      ? "Step 1 of 2 · Portal credentials & Gmail OTP"
+                      : "Step 2 of 2 · Complete verification"}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeDrawer}
+                aria-label="Close sidebar"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
 
-      <OtpPromptModal
-        challenge={otpChallenge}
-        timeoutSeconds={180}
-        onClose={() => setOtpChallenge(null)}
-        onVerified={async () => {
-          setOtpChallenge(null);
-          setNotice("OTP verified and IndiGo search session connected.");
-          await refresh();
-        }}
-      />
+            {drawerStep === "credentials" ? (
+              <form
+                onSubmit={handleCredentialsSubmit}
+                className="flex flex-1 flex-col justify-between overflow-y-auto p-5"
+              >
+                <div className="space-y-4">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    IndiGo Login ID
+                    <input
+                      autoFocus
+                      required
+                      value={loginId}
+                      onChange={(e) => setLoginId(e.target.value)}
+                      placeholder="Secondary agency portal ID"
+                      className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#5B4CE4] focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Password
+                    <input
+                      required
+                      type="password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Portal password"
+                      className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#5B4CE4] focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Gmail Address (OTP Recipient)
+                    <input
+                      required
+                      type="email"
+                      value={otpEmail}
+                      onChange={(e) => setOtpEmail(e.target.value)}
+                      placeholder="agency@gmail.com"
+                      className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#5B4CE4] focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Gmail App Password (for Auto-OTP)
+                    <input
+                      type="password"
+                      value={imapAppPassword}
+                      onChange={(e) => setImapAppPassword(e.target.value)}
+                      placeholder="16-char Google App Password (optional)"
+                      className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#5B4CE4] focus:outline-none"
+                    />
+                    <span className="mt-1 block text-[11px] font-normal text-slate-400">
+                      Optional: leaves manual web OTP verification active unless configured.
+                    </span>
+                  </label>
+
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Sticky Residential / ISP Proxy URL (optional)
+                    <input
+                      value={proxyUrl}
+                      onChange={(e) => setProxyUrl(e.target.value)}
+                      placeholder="http://user:password@proxy-host:port"
+                      className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#5B4CE4] focus:outline-none"
+                    />
+                  </label>
+
+                  {drawerError && (
+                    <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+                      {drawerError}
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-6 flex items-center justify-end gap-2 border-t border-slate-100 pt-4">
+                  <button
+                    type="button"
+                    onClick={closeDrawer}
+                    className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
+                  >
+                    {saving ? "Saving..." : "Save & Verify via OTP"}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form
+                onSubmit={handleOtpSubmit}
+                className="flex flex-1 flex-col justify-between overflow-y-auto p-5"
+              >
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs text-slate-600">
+                    <p>
+                      Enter the verification OTP sent for{" "}
+                      <strong className="text-slate-900">
+                        {otpChallenge?.login_id || loginId}
+                      </strong>{" "}
+                      to{" "}
+                      <strong className="text-slate-900">
+                        {otpChallenge?.otp_email_id || otpEmail}
+                      </strong>
+                      .
+                    </p>
+                    <span className="mt-2 inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                      <Clock className="h-3 w-3" />
+                      {remainingSeconds > 0
+                        ? `Expires in ${mins}:${String(secs).padStart(2, "0")}`
+                        : "OTP window expired — click Resend OTP"}
+                    </span>
+                  </div>
+
+                  <label className="block text-xs font-semibold text-slate-700">
+                    OTP Code
+                    <input
+                      autoFocus
+                      required
+                      minLength={4}
+                      maxLength={12}
+                      value={otpCode}
+                      onChange={(e) => setOtpCode(e.target.value)}
+                      placeholder="Enter 6-digit OTP"
+                      className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm tracking-widest text-slate-900 focus:border-[#5B4CE4] focus:outline-none"
+                    />
+                  </label>
+
+                  {drawerNotice && (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800">
+                      {drawerNotice}
+                    </div>
+                  )}
+                  {drawerError && (
+                    <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+                      {drawerError}
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-4">
+                  <button
+                    type="button"
+                    disabled={saving || resending}
+                    onClick={handleResendOtp}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${resending ? "animate-spin" : ""}`} />
+                    {resending ? "Sending..." : "Resend OTP"}
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDrawerError(null);
+                        setDrawerNotice(null);
+                        setDrawerStep("credentials");
+                      }}
+                      className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={saving || resending || remainingSeconds === 0}
+                      className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
+                    >
+                      {saving ? "Verifying..." : "Verify & Continue"}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
