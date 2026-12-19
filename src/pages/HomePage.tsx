@@ -7,13 +7,9 @@ import {
   ConnectorPublic,
   listAlerts,
   listConnectors,
-  listNdcConnections,
   listPnrWatches,
-  NdcConnectionPublic,
   PnrWatchItem,
   runDuePnrChecks,
-  syncMainAccountPnrs,
-  syncNdcPnrs,
 } from "../lib/api";
 
 function getGreeting(): string {
@@ -28,22 +24,19 @@ export function HomePage() {
   const [watches, setWatches] = useState<PnrWatchItem[]>([]);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
-  const [ndcConnections, setNdcConnections] = useState<NdcConnectionPublic[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   async function loadAll() {
     try {
-      const [w, a, c, ndc] = await Promise.all([
+      const [w, a, c] = await Promise.all([
         listPnrWatches(),
         listAlerts(),
         listConnectors(),
-        listNdcConnections(),
       ]);
       setWatches(w);
       setAlerts(a);
-      setConnectors(c);
-      setNdcConnections(ndc);
+      setConnectors(c.filter((item) => item.account_role === "search_pricing"));
     } catch {
       // Keep dashboard graceful if backend isn't reachable yet
     }
@@ -67,30 +60,13 @@ export function HomePage() {
     }
   }
 
-  const ndcConnected = ndcConnections.some((n) => n.status === "connected");
-
-  async function handleSyncMain() {
-    setBusy(true);
-    setNotice(null);
-    try {
-      const res = ndcConnected ? await syncNdcPnrs() : await syncMainAccountPnrs();
-      setNotice(`Synced ${res.fetched} PNR(s) from IndiGo (${res.newly_enrolled} new).`);
-      await loadAll();
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : "PNR sync failed");
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const todayLabel = new Date().toLocaleDateString("en-IN", {
     weekday: "short",
     day: "numeric",
     month: "short",
   });
   const activeCount = watches.filter((w) => w.status === "active").length;
-  const connectedCount =
-    (ndcConnected ? 1 : 0) + connectors.filter((c) => c.status === "connected").length;
+  const connectedCount = connectors.filter((c) => c.status === "connected").length;
 
   return (
     <div className="space-y-6">
@@ -146,26 +122,25 @@ export function HomePage() {
 
           {alerts.length === 0 && watches.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-200 bg-white p-8 text-center">
-              <p className="text-sm font-semibold text-slate-800">No synced PNRs yet</p>
+              <p className="text-sm font-semibold text-slate-800">No monitored PNRs yet</p>
               <p className="mt-1 text-xs text-slate-500">
-                Active bookings are automatically synced from your authorized IndiGo NDC API
-                (or Portal fallback) and checked 3× daily at 06:00, 14:00, and 22:00 IST.
+                Upload your IndiGo Transaction Report on Price Watch and connect your IndiGo Search
+                Account to start automated fare comparisons.
               </p>
               <div className="mt-4 flex flex-wrap justify-center gap-2">
                 <button
                   type="button"
-                  disabled={busy}
-                  onClick={handleSyncMain}
-                  className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
+                  onClick={() => navigate("/bookings/price-watch")}
+                  className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0]"
                 >
-                  Sync PNRs from IndiGo
+                  Open Price Watch
                 </button>
                 <button
                   type="button"
                   onClick={() => navigate("/connectors")}
                   className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
-                  Connect IndiGo Accounts
+                  Connect IndiGo Search Account
                 </button>
               </div>
             </div>
@@ -315,13 +290,10 @@ export function HomePage() {
                 <ShieldCheck className="h-4 w-4 text-emerald-600" />
                 Supplier Connections
               </span>
-              <span className="text-slate-500">
-                {ndcConnected ? "NDC Connected" : `${connectedCount} connected`}
-              </span>
+              <span className="text-slate-500">{connectedCount} connected</span>
             </div>
             <p className="mt-1 text-[11px] text-slate-500">
-              Primary IndiGo NDC API handles PNR sync and 3× daily monitoring; Agent Portal remains
-              available as isolated fallback.
+              Secondary IndiGo Search Account powers live meta-search and Price Watch comparisons.
             </p>
           </div>
         </div>

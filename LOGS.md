@@ -1155,3 +1155,29 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
   - `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`).
   - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 3.27s`).
   - `.\.venv\Scripts\python.exe -m pytest -v` passed all `32` tests (`32 passed, 1 warning in 14.92s`).
+
+## Iteration 53 — Push backup snapshot to GitHub and reset codebase to clean frontend-only starter
+
+### Last update
+
+`2026-12-19 13:23 IST` · Commit: `4a51286` (pre-reset full-stack backup pushed to `origin/main`) · Pending cleanup commit: `Reset to clean frontend-only starter (remove backend, DB, NDC, and primary IndiGo connection)`
+
+### Expected change and Functioning
+
+- Commit and push the entire pre-reset full-stack codebase (backend, database models/migrations, desktop launcher, NDC API connector, tests) to `origin/main` so full history is preserved.
+- Remove the Python/FastAPI backend, Alembic migrations, SQLite database/runtime artifacts, NDC API portal connection UI, and primary IndiGo (`main_pnr`) connection UI so the repository starts fresh from 0 with only the clean React/Vite frontend.
+
+### Edits made
+
+- Git backup snapshot:
+  - Committed and pushed commit `4a51286` (`Snapshot full-stack backend and frontend before clean slate reset`) to `origin/main` (`ea389a5..4a51286`).
+- Removed backend, database, and tooling directories/files:
+  - Deleted `app/`, `api/`, `alembic/`, `desktop/`, `scripts/`, `tests/`, `.playwright_profiles/`, `.travelwatch/`, `.pytest_cache/`, `.ruff_cache/`, `alembic.ini`, `pyproject.toml`, `requirements.txt`, `uv.lock`, `alembic.ini`, `.env`, `PILOT.md`, and `travelwatch.db` (`travel_watch.db`, `logs/desktop.log`, and `.venv/Scripts/python.exe` remained locked by the user's running `travelwatch_desktop.py` process).
+- Updated build & deployment config:
+  - `c:\Users\goenk\Desktop\Travelcrm\package.json`, `vite.config.ts`, `vercel.json`, `.env.example`, and `README.md`: removed Python/API dev scripts, Vite `/api` proxy, Vercel `/api/index` rewrite, and backend env vars.
+- Cleaned frontend UI & API layer (`src/`):
+  - `c:\Users\goenk\Desktop\Travelcrm\src\lib\api.ts`: removed all NDC API types/endpoints (`NdcConnectionPublic`, `listNdcConnections`, `connectIndigoNdc`, `syncNdcPnrs`), removed `syncMainAccountPnrs` and `"main_pnr"` role references, added `fetchJsonOrFallback` / `parseJsonOrThrow` / `ensureOk` so all pages render cleanly with empty defaults without a backend.
+  - `c:\Users\goenk\Desktop\Travelcrm\src\pages\ConnectorsPage.tsx`: removed `"API-First NDC Architecture"` badge, entire IndiGo NDC API card/form, and primary booking account card (`main_pnr`), leaving only the `IndiGo Search Account` and guard controls.
+  - `c:\Users\goenk\Desktop\Travelcrm\src\pages\HomePage.tsx`, `c:\Users\goenk\Desktop\Travelcrm\src\pages\PriceWatchPage.tsx`, and `c:\Users\goenk\Desktop\Travelcrm\src\components\PriceWatchUnpaidBanner.tsx`: removed NDC and primary-account references/sync buttons while preserving flight search, price watch UI, and transaction report CSV upload UI.
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 6.99s`).

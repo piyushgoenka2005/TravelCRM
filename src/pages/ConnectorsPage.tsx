@@ -1,22 +1,18 @@
 import { FormEvent, useEffect, useState } from "react";
-import { Globe, KeyRound, RefreshCw, ShieldAlert, ShieldCheck, Zap } from "lucide-react";
+import { Globe, KeyRound, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import { OtpPromptModal } from "../components/OtpPromptModal";
 import {
   connectIndigo,
-  connectIndigoNdc,
   ConnectorPublic,
   getIndiGoGuardStatus,
   getIndiGoSearchTemplates,
   IndiGoGuardSnapshot,
   inspectIndiGoManageBooking,
   listConnectors,
-  listNdcConnections,
-  NdcConnectionPublic,
   OtpChallenge,
   resetIndiGoCooldown,
   runIndiGoKeepalive,
   SearchTemplateSummary,
-  syncNdcPnrs,
   toggleIndiGoDiagnosticCapture,
 } from "../lib/api";
 
@@ -43,17 +39,8 @@ function formatIstTime(iso?: string | null): string {
 }
 
 export function ConnectorsPage() {
-  const [ndcList, setNdcList] = useState<NdcConnectionPublic[]>([]);
-  const [showNdcForm, setShowNdcForm] = useState(false);
-  const [ndcEnv, setNdcEnv] = useState<"sandbox" | "production">("sandbox");
-  const [agencyCode, setAgencyCode] = useState("");
-  const [clientId, setClientId] = useState("");
-  const [clientSecret, setClientSecret] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [baseUrl, setBaseUrl] = useState("https://developer.goindigo.in");
-
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
-  const [editingRole, setEditingRole] = useState<"main_pnr" | "search_pricing" | null>(null);
+  const [showForm, setShowForm] = useState(false);
   const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
   const [loginId, setLoginId] = useState("");
   const [password, setPassword] = useState("");
@@ -73,14 +60,12 @@ export function ConnectorsPage() {
 
   async function refresh() {
     try {
-      const [ndc, portal, guard, tplResp] = await Promise.all([
-        listNdcConnections(),
+      const [portal, guard, tplResp] = await Promise.all([
         listConnectors(),
         getIndiGoGuardStatus(),
         getIndiGoSearchTemplates().catch(() => null),
       ]);
-      setNdcList(ndc);
-      setConnectors(portal);
+      setConnectors(portal.filter((c) => c.account_role === "search_pricing"));
       setGuardSnap(guard);
       if (tplResp) setSearchTemplates(tplResp.templates);
     } catch (err) {
@@ -92,78 +77,15 @@ export function ConnectorsPage() {
     void refresh();
   }, []);
 
-  const activeNdc = ndcList[0];
+  const searchConnector = connectors.find((c) => c.account_role === "search_pricing");
 
-  function openNdcForm() {
-    if (activeNdc) {
-      setNdcEnv(activeNdc.environment);
-      setAgencyCode(activeNdc.agency_code);
-      setClientId(activeNdc.client_id);
-      setBaseUrl(activeNdc.base_url);
-    }
-    setClientSecret("");
-    setApiKey("");
-    setShowNdcForm(true);
-    setEditingRole(null);
-    setOtpChallenge(null);
-    setError(null);
-    setNotice(null);
-  }
-
-  async function handleNdcSubmit(e: FormEvent) {
-    e.preventDefault();
-    setSaving(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const saved = await connectIndigoNdc({
-        environment: ndcEnv,
-        agency_code: agencyCode.trim(),
-        client_id: clientId.trim(),
-        client_secret: clientSecret,
-        api_key: apiKey.trim() || undefined,
-        base_url: baseUrl.trim() || undefined,
-      });
-      setShowNdcForm(false);
-      setClientSecret("");
-      setApiKey("");
-      if (saved.status === "connected") {
-        setNotice("IndiGo NDC API authorized. Token renewal is automatic (zero OTP required).");
-      } else if (saved.last_error) {
-        setError(saved.last_error);
-      }
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "NDC connection failed");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleNdcSync() {
-    setSaving(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await syncNdcPnrs();
-      setNotice(`Synced ${res.fetched} PNR(s) via IndiGo NDC (${res.newly_enrolled} new).`);
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "NDC PNR sync failed");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  function openForm(role: "main_pnr" | "search_pricing") {
-    const existing = connectors.find((c) => c.account_role === role);
-    setLoginId(existing?.login_id ?? "");
+  function openForm() {
+    setLoginId(searchConnector?.login_id ?? "");
     setPassword("");
-    setOtpEmail(existing?.otp_email_id ?? "");
+    setOtpEmail(searchConnector?.otp_email_id ?? "");
     setImapAppPassword("");
     setProxyUrl("");
-    setEditingRole(role);
-    setShowNdcForm(false);
+    setShowForm(true);
     setOtpChallenge(null);
     setError(null);
     setNotice(null);
@@ -171,20 +93,19 @@ export function ConnectorsPage() {
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!editingRole) return;
     setSaving(true);
     setError(null);
     setNotice(null);
     try {
       const updated = await connectIndigo({
-        account_role: editingRole,
+        account_role: "search_pricing",
         login_id: loginId.trim(),
         password,
         otp_email_id: otpEmail.trim(),
         imap_app_password: imapAppPassword.trim() || undefined,
         proxy_url: proxyUrl.trim() || undefined,
       });
-      setEditingRole(null);
+      setShowForm(false);
       setPassword("");
       setImapAppPassword("");
       setProxyUrl("");
@@ -196,7 +117,7 @@ export function ConnectorsPage() {
         );
       } else if (updated.status === "awaiting_otp") {
         setOtpChallenge({
-          account_role: editingRole,
+          account_role: "search_pricing",
           otp_email_id: updated.otp_email_id,
           login_id: updated.login_id,
           challenge_id: updated.otp_challenge_id ?? null,
@@ -214,36 +135,19 @@ export function ConnectorsPage() {
     }
   }
 
-  const roles: Array<{
-    role: "main_pnr" | "search_pricing";
-    title: string;
-    purpose: string;
-  }> = [
-    {
-      role: "main_pnr",
-      title: "Agent Portal Booking Account (Fallback)",
-      purpose: "Fallback PNR import when legacy portal bookings are not visible in NDC.",
-    },
-    {
-      role: "search_pricing",
-      title: "Agent Portal Search Account (Fallback)",
-      purpose: "Optional browser fallback for live fare comparison if NDC is unavailable.",
-    },
-  ];
-
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-2xl font-bold text-slate-900">Suppliers &amp; Airline Connections</h2>
           <p className="mt-0.5 text-sm text-slate-500">
-            Connect your authorized IndiGo NDC API credentials for automated 3× daily price
-            monitoring, with isolated Agent Portal browser fallback.
+            Connect your IndiGo search account for live meta-search and automated Price Watch fare
+            comparisons.
           </p>
         </div>
         <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-600">
           <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-          API-First NDC Architecture
+          IndiGo Search Connector
         </span>
       </div>
 
@@ -276,7 +180,7 @@ export function ConnectorsPage() {
                 </span>
               </div>
               <p className="mt-1 text-xs text-slate-600">
-                Runs directly on the deployed server inside isolated persistent Chromium contexts (
+                Runs inside isolated persistent browser contexts (
                 <code>{guardSnap?.session_partition ?? "persist:b2c-indigo"}</code>) with stealth
                 fetch/XHR response relay, cooldown jitter, 403/429 circuit breaker, and manual web
                 OTP modal handling.
@@ -354,6 +258,9 @@ export function ConnectorsPage() {
                 try {
                   const snap = await getIndiGoGuardStatus();
                   setGuardSnap(snap);
+                  if (!snap) {
+                    setError("No backend API connected yet (frontend-only mode).");
+                  }
                 } catch (err) {
                   setError(err instanceof Error ? err.message : "Failed to refresh guard status");
                 } finally {
@@ -506,56 +413,65 @@ export function ConnectorsPage() {
         </div>
       </div>
 
-      {/* Primary: IndiGo NDC Developer Portal API */}
-      <div className="rounded-2xl border border-indigo-200/90 bg-indigo-50/30 p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+      {/* IndiGo Search Account */}
+      <div className="rounded-2xl border border-slate-200/90 bg-slate-50/60 p-5">
+        <div className="flex items-start justify-between gap-3">
           <div className="flex items-start gap-3">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#5B4CE4] text-white">
-              <Zap className="h-5 w-5" />
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-50 text-orange-600">
+              <KeyRound className="h-5 w-5" />
             </span>
             <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-base font-bold text-slate-900">IndiGo NDC API (Primary)</h3>
-                <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-semibold text-[#5B4CE4]">
-                  Auto Token Renewal · No OTP
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-slate-600">
-                Authorized developer.goindigo.in credentials for PNR import and 3× daily comparable
-                fare checks (06:00, 14:00, 22:00 IST).
+              <h3 className="text-sm font-bold text-slate-900">IndiGo Search Account</h3>
+              <p className="mt-1 text-xs text-slate-500">
+                Secondary IndiGo agent account used exclusively for live flight searches and Price
+                Watch fare comparisons so your main booking account stays untouched.
               </p>
             </div>
           </div>
-
           <span
             className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-              activeNdc?.status === "connected"
+              searchConnector?.status === "connected"
                 ? "bg-emerald-50 text-emerald-700"
-                : activeNdc?.status === "error"
-                  ? "bg-red-50 text-red-700"
-                  : "bg-slate-200/70 text-slate-600"
+                : searchConnector?.status === "awaiting_otp"
+                  ? "bg-amber-50 text-amber-700"
+                  : searchConnector?.status === "error"
+                    ? "bg-red-50 text-red-700"
+                    : "bg-slate-200/70 text-slate-600"
             }`}
           >
-            {formatStatusLabel(activeNdc?.status)}
+            {formatStatusLabel(searchConnector?.status)}
           </span>
         </div>
 
-        {activeNdc && (
-          <div className="mt-4 grid gap-2 rounded-xl border border-slate-200/80 bg-white p-3.5 text-xs text-slate-700 sm:grid-cols-4">
+        {searchConnector && (
+          <div className="mt-4 space-y-1 rounded-xl border border-slate-200/80 bg-white p-3.5 text-xs text-slate-700">
             <div>
-              Agency: <strong>{activeNdc.agency_code || "—"}</strong> ({activeNdc.environment})
+              Login ID: <strong>{searchConnector.login_id}</strong>
             </div>
             <div>
-              Client ID: <strong>{activeNdc.client_id}</strong>
+              OTP Gmail: <strong>{searchConnector.otp_email_id}</strong>{" "}
+              <span
+                className={`ml-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  searchConnector.imap_auto_otp
+                    ? "bg-emerald-50 text-emerald-700"
+                    : "bg-slate-100 text-slate-500"
+                }`}
+              >
+                {searchConnector.imap_auto_otp ? "Auto-OTP Active" : "Manual OTP only"}
+              </span>
+              {searchConnector.has_proxy && searchConnector.proxy_masked && (
+                <span className="ml-1.5 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-[#5B4CE4]">
+                  Proxy {searchConnector.proxy_masked}
+                </span>
+              )}
             </div>
-            <div>
-              Token Expires: <strong>{formatIstTime(activeNdc.token_expires_at)}</strong>
-            </div>
-            <div>
-              Last Sync: <strong>{formatIstTime(activeNdc.last_synced_at)}</strong>
-            </div>
-            {activeNdc.last_error && (
-              <div className="text-red-600 sm:col-span-4">{activeNdc.last_error}</div>
+            {searchConnector.last_keepalive_at && (
+              <div className="text-[11px] text-slate-500">
+                Last Keepalive: <strong>{formatIstTime(searchConnector.last_keepalive_at)}</strong>
+              </div>
+            )}
+            {searchConnector.last_error && (
+              <div className="pt-1 text-red-600">{searchConnector.last_error}</div>
             )}
           </div>
         )}
@@ -563,235 +479,38 @@ export function ConnectorsPage() {
         <div className="mt-4 flex flex-wrap gap-2">
           <button
             type="button"
-            disabled={saving}
-            onClick={openNdcForm}
-            className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
+            onClick={openForm}
+            className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0]"
           >
-            {activeNdc ? "Update NDC Credentials" : "Connect IndiGo NDC"}
+            {searchConnector ? "Update Search Credentials" : "Connect IndiGo Search Account"}
           </button>
-          {activeNdc?.status === "connected" && (
+          {searchConnector && searchConnector.status !== "connected" && (
             <button
               type="button"
-              disabled={saving}
-              onClick={handleNdcSync}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              onClick={() => {
+                setOtpChallenge({
+                  account_role: "search_pricing",
+                  otp_email_id: searchConnector.otp_email_id,
+                  login_id: searchConnector.login_id,
+                  message: `Enter OTP sent to ${searchConnector.otp_email_id}`,
+                });
+                setShowForm(false);
+                setError(null);
+              }}
+              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${saving ? "animate-spin" : ""}`} />
-              Sync Active PNRs
+              Enter OTP
             </button>
           )}
         </div>
       </div>
 
-      {showNdcForm && (
-        <form
-          onSubmit={handleNdcSubmit}
-          className="space-y-4 rounded-2xl border border-indigo-200 bg-white p-5 shadow-xs"
-        >
-          <h3 className="text-sm font-bold text-slate-900">Configure IndiGo NDC API Credentials</h3>
-          <div className="grid gap-4 sm:grid-cols-3">
-            <label className="text-xs font-semibold text-slate-600">
-              Environment
-              <select
-                value={ndcEnv}
-                onChange={(e) => setNdcEnv(e.target.value as "sandbox" | "production")}
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              >
-                <option value="sandbox">Sandbox</option>
-                <option value="production">Production</option>
-              </select>
-            </label>
-            <label className="text-xs font-semibold text-slate-600">
-              Agency / Organization Code
-              <input
-                value={agencyCode}
-                onChange={(e) => setAgencyCode(e.target.value)}
-                placeholder="e.g. KTCCU336"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-            <label className="text-xs font-semibold text-slate-600">
-              NDC Gateway Base URL
-              <input
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder="https://developer.goindigo.in"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-            <label className="text-xs font-semibold text-slate-600">
-              Client ID
-              <input
-                required
-                value={clientId}
-                onChange={(e) => setClientId(e.target.value)}
-                placeholder="NDC OAuth Client ID"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-            <label className="text-xs font-semibold text-slate-600">
-              Client Secret
-              <input
-                required
-                type="password"
-                value={clientSecret}
-                onChange={(e) => setClientSecret(e.target.value)}
-                placeholder="NDC OAuth Client Secret"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-            <label className="text-xs font-semibold text-slate-600">
-              API Key (optional)
-              <input
-                type="password"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="X-Api-Key if required"
-                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
-              />
-            </label>
-          </div>
-          <div className="flex gap-2">
-            <button
-              type="submit"
-              disabled={saving}
-              className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0] disabled:opacity-60"
-            >
-              {saving ? "Authorizing..." : "Save & Authorize NDC Token"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowNdcForm(false)}
-              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Cancel
-            </button>
-          </div>
-        </form>
-      )}
-
-      {/* Isolated Fallback: Agent Portal Browser + OTP */}
-      <div className="space-y-3 border-t border-slate-100 pt-4">
-        <div>
-          <h3 className="text-sm font-bold text-slate-800">
-            Agent Portal Browser Fallback (Isolated)
-          </h3>
-          <p className="text-xs text-slate-500">
-            Separate from NDC API credentials. Retained strictly as an authorized fallback for
-            portal-only operations.
-          </p>
-        </div>
-
-        <div className="grid gap-4 md:grid-cols-2">
-          {roles.map(({ role, title, purpose }) => {
-            const conn = connectors.find((c) => c.account_role === role);
-            return (
-              <div
-                key={role}
-                className="rounded-2xl border border-slate-200/90 bg-slate-50/60 p-5"
-              >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-start gap-3">
-                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-50 text-orange-600">
-                      <KeyRound className="h-5 w-5" />
-                    </span>
-                    <div>
-                      <h4 className="text-sm font-bold text-slate-900">{title}</h4>
-                      <p className="mt-1 text-xs text-slate-500">{purpose}</p>
-                    </div>
-                  </div>
-                  <span
-                    className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                      conn?.status === "connected"
-                        ? "bg-emerald-50 text-emerald-700"
-                        : conn?.status === "awaiting_otp"
-                          ? "bg-amber-50 text-amber-700"
-                          : conn?.status === "error"
-                            ? "bg-red-50 text-red-700"
-                            : "bg-slate-200/70 text-slate-600"
-                    }`}
-                  >
-                    {formatStatusLabel(conn?.status)}
-                  </span>
-                </div>
-
-                {conn && (
-                  <div className="mt-4 space-y-1 rounded-xl border border-slate-200/80 bg-white p-3.5 text-xs text-slate-700">
-                    <div>
-                      Login ID: <strong>{conn.login_id}</strong>
-                    </div>
-                    <div>
-                      OTP Gmail: <strong>{conn.otp_email_id}</strong>{" "}
-                      <span
-                        className={`ml-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                          conn.imap_auto_otp
-                            ? "bg-emerald-50 text-emerald-700"
-                            : "bg-slate-100 text-slate-500"
-                        }`}
-                      >
-                        {conn.imap_auto_otp ? "Auto-OTP Active" : "Manual OTP only"}
-                      </span>
-                      {conn.has_proxy && conn.proxy_masked && (
-                        <span className="ml-1.5 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-[#5B4CE4]">
-                          Proxy {conn.proxy_masked}
-                        </span>
-                      )}
-                    </div>
-                    {conn.last_keepalive_at && (
-                      <div className="text-[11px] text-slate-500">
-                        Last Keepalive: <strong>{formatIstTime(conn.last_keepalive_at)}</strong>
-                      </div>
-                    )}
-                    {conn.last_error && (
-                      <div className="pt-1 text-red-600">{conn.last_error}</div>
-                    )}
-                  </div>
-                )}
-
-                <div className="mt-4 flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openForm(role)}
-                    className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-                  >
-                    {conn ? "Update Fallback Credentials" : "Configure Fallback"}
-                  </button>
-                  {conn && conn.status !== "connected" && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOtpChallenge({
-                          account_role: role,
-                          otp_email_id: conn.otp_email_id,
-                          login_id: conn.login_id,
-                          message: `Enter OTP sent to ${conn.otp_email_id}`,
-                        });
-                        setEditingRole(null);
-                        setShowNdcForm(false);
-                        setError(null);
-                      }}
-                      className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                    >
-                      Enter OTP
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-
-      {editingRole && (
+      {showForm && (
         <form
           onSubmit={handleSubmit}
           className="space-y-4 rounded-2xl border border-indigo-200 bg-indigo-50/30 p-5"
         >
-          <h3 className="text-sm font-bold text-slate-900">
-            {editingRole === "main_pnr"
-              ? "Configure Agent Portal Booking Fallback"
-              : "Configure Agent Portal Search Fallback"}
-          </h3>
+          <h3 className="text-sm font-bold text-slate-900">Configure IndiGo Search Account</h3>
           <div className="grid gap-4 sm:grid-cols-2">
             <label className="text-xs font-semibold text-slate-600">
               IndiGo Login ID
@@ -799,7 +518,7 @@ export function ConnectorsPage() {
                 required
                 value={loginId}
                 onChange={(e) => setLoginId(e.target.value)}
-                placeholder="Agency portal ID"
+                placeholder="Secondary agency portal ID"
                 className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
               />
             </label>
@@ -858,7 +577,7 @@ export function ConnectorsPage() {
             </button>
             <button
               type="button"
-              onClick={() => setEditingRole(null)}
+              onClick={() => setShowForm(false)}
               className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
             >
               Cancel
@@ -873,7 +592,7 @@ export function ConnectorsPage() {
         onClose={() => setOtpChallenge(null)}
         onVerified={async () => {
           setOtpChallenge(null);
-          setNotice("OTP verified and IndiGo portal session connected.");
+          setNotice("OTP verified and IndiGo search session connected.");
           await refresh();
         }}
       />

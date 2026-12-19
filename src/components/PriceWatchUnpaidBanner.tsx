@@ -78,8 +78,7 @@ export function PriceWatchUnpaidBanner({
           <AlertTriangle className="h-4 w-4 shrink-0 text-orange-600" />
           <div>
             <strong className="font-bold">Supplier Connector Attention Needed.</strong> Connect your
-            IndiGo NDC API credentials or Agent Portal fallback on Suppliers before running live
-            checks.
+            IndiGo Search Account on Suppliers before running live checks.
           </div>
         </div>
         <button

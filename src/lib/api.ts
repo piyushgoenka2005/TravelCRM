@@ -1,24 +1,12 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api/v1";
 
-export interface NdcConnectionPublic {
-  id: string;
-  provider: string;
-  environment: "sandbox" | "production";
-  agency_code: string;
-  client_id: string;
-  base_url: string;
-  status: string;
-  token_expires_at: string | null;
-  last_error: string | null;
-  last_verified_at: string | null;
-  last_synced_at: string | null;
-}
+export type PortalAccountRole = "search_pricing";
 
 export interface ConnectorPublic {
   id: string;
   vendor_code: string;
   tenant_id?: string;
-  account_role: "main_pnr" | "search_pricing";
+  account_role: PortalAccountRole;
   login_id: string;
   otp_email_id: string;
   imap_auto_otp: boolean;
@@ -146,7 +134,7 @@ export interface JobRunItem {
 }
 
 export interface OtpChallenge {
-  account_role: "main_pnr" | "search_pricing";
+  account_role: PortalAccountRole;
   otp_email_id: string;
   login_id: string;
   message: string;
@@ -163,6 +151,32 @@ export class OtpRequiredError extends Error {
   }
 }
 
+function isJsonResponse(res: Response): boolean {
+  const ct = res.headers.get("content-type") || "";
+  return ct.toLowerCase().includes("application/json");
+}
+
+async function fetchJsonOrFallback<T>(url: string, fallback: T): Promise<T> {
+  try {
+    const res = await fetch(url);
+    if (!res.ok || !isJsonResponse(res)) return fallback;
+    return (await res.json()) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+async function ensureOk(res: Response, fallback: string): Promise<void> {
+  if (!res.ok || !isJsonResponse(res)) {
+    throw new Error(await readErrorMessage(res, fallback));
+  }
+}
+
+async function parseJsonOrThrow<T>(res: Response, fallback: string): Promise<T> {
+  await ensureOk(res, fallback);
+  return (await res.json()) as T;
+}
+
 async function readErrorMessage(res: Response, fallback: string): Promise<string> {
   let body = "";
   try {
@@ -171,16 +185,22 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
     body = "";
   }
 
-  if (res.status >= 500 && !body) {
-    return "Backend API is unreachable on port 8000. Run 'npm run dev' (or 'npm run dev:api' if Vite is already running).";
+  if (
+    res.status === 404 ||
+    (res.status >= 500 && (!body || body.startsWith("<")))
+  ) {
+    return "No backend API connected yet (frontend-only mode).";
   }
 
   if (body) {
+    if (body.startsWith("<!doctype") || body.startsWith("<html") || body.startsWith("<")) {
+      return "No backend API connected yet (frontend-only mode).";
+    }
     try {
       const parsed = JSON.parse(body) as {
         detail?: unknown;
         otp_required?: boolean;
-        account_role?: "main_pnr" | "search_pricing";
+        account_role?: PortalAccountRole;
         otp_email_id?: string;
         login_id?: string;
         challenge_id?: string;
@@ -212,47 +232,12 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
   return `${fallback} (${res.status})`;
 }
 
-export async function listNdcConnections(): Promise<NdcConnectionPublic[]> {
-  const res = await fetch(`${API_BASE}/connectors/ndc`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load NDC status"));
-  return res.json();
-}
-
-export async function connectIndigoNdc(payload: {
-  environment: "sandbox" | "production";
-  agency_code: string;
-  client_id: string;
-  client_secret: string;
-  api_key?: string;
-  base_url?: string;
-}): Promise<NdcConnectionPublic> {
-  const res = await fetch(`${API_BASE}/connectors/ndc/connect`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to connect IndiGo NDC"));
-  return res.json();
-}
-
-export async function syncNdcPnrs(): Promise<{
-  fetched: number;
-  newly_enrolled: number;
-  job_id: string;
-}> {
-  const res = await fetch(`${API_BASE}/connectors/ndc/sync-pnrs`, { method: "POST" });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "NDC PNR sync failed"));
-  return res.json();
-}
-
 export async function listConnectors(): Promise<ConnectorPublic[]> {
-  const res = await fetch(`${API_BASE}/connectors`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to fetch connectors"));
-  return res.json();
+  return fetchJsonOrFallback(`${API_BASE}/connectors`, []);
 }
 
 export async function connectIndigo(payload: {
-  account_role: "main_pnr" | "search_pricing";
+  account_role: PortalAccountRole;
   login_id: string;
   password: string;
   otp_email_id: string;
@@ -264,24 +249,28 @@ export async function connectIndigo(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to connect IndiGo"));
+  if (!res.ok || !isJsonResponse(res)) {
+    throw new Error(await readErrorMessage(res, "Failed to connect IndiGo"));
+  }
   return res.json();
 }
 
 export async function retriggerIndigoOtp(
-  accountRole: "main_pnr" | "search_pricing"
+  accountRole: PortalAccountRole
 ): Promise<ConnectorPublic> {
   const res = await fetch(`${API_BASE}/connectors/indigo/retrigger-otp`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ account_role: accountRole }),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Could not request fresh OTP"));
+  if (!res.ok || !isJsonResponse(res)) {
+    throw new Error(await readErrorMessage(res, "Could not request fresh OTP"));
+  }
   return res.json();
 }
 
 export async function verifyIndigoOtp(payload: {
-  account_role: "main_pnr" | "search_pricing";
+  account_role: PortalAccountRole;
   otp_code: string;
 }): Promise<ConnectorPublic> {
   const res = await fetch(`${API_BASE}/connectors/indigo/verify-otp`, {
@@ -289,7 +278,9 @@ export async function verifyIndigoOtp(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "OTP verification failed"));
+  if (!res.ok || !isJsonResponse(res)) {
+    throw new Error(await readErrorMessage(res, "OTP verification failed"));
+  }
   return res.json();
 }
 
@@ -310,20 +301,11 @@ export interface PnrReportSyncResult {
 export interface ReportInboxStatus {
   enabled: boolean;
   folder: string;
-  main_account_automation: boolean;
   last_import: (PnrReportSyncResult & { file: string; imported_at: string; error?: string }) | null;
 }
 
-export async function getReportInboxStatus(): Promise<ReportInboxStatus> {
-  const res = await fetch(`${API_BASE}/connectors/indigo/report-inbox`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Report inbox status failed"));
-  return res.json();
-}
-
-export async function syncMainAccountPnrs(): Promise<PnrReportSyncResult> {
-  const res = await fetch(`${API_BASE}/connectors/indigo/sync-pnrs`, { method: "POST" });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "PNR sync failed"));
-  return res.json();
+export async function getReportInboxStatus(): Promise<ReportInboxStatus | null> {
+  return fetchJsonOrFallback(`${API_BASE}/connectors/indigo/report-inbox`, null);
 }
 
 export async function importTransactionReport(csvText: string): Promise<PnrReportSyncResult> {
@@ -332,7 +314,9 @@ export async function importTransactionReport(csvText: string): Promise<PnrRepor
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ csv_text: csvText }),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Transaction Report import failed"));
+  if (!res.ok || !isJsonResponse(res)) {
+    throw new Error(await readErrorMessage(res, "Transaction Report import failed"));
+  }
   return res.json();
 }
 
@@ -362,26 +346,24 @@ export async function searchFlights(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Search failed"));
+  if (!res.ok || !isJsonResponse(res)) {
+    throw new Error(await readErrorMessage(res, "Search failed"));
+  }
   return res.json();
 }
 
 export async function listPnrWatches(): Promise<PnrWatchItem[]> {
-  const res = await fetch(`${API_BASE}/pnr-watches`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load watches"));
-  return res.json();
+  return fetchJsonOrFallback(`${API_BASE}/pnr-watches`, []);
 }
 
 export async function getPnrFareHistory(watchId: string): Promise<FareHistoryItem[]> {
   const res = await fetch(`${API_BASE}/pnr-watches/${watchId}/fare-history`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load fare history"));
-  return res.json();
+  return parseJsonOrThrow(res, "Failed to load fare history");
 }
 
 export async function checkSinglePnr(watchId: string): Promise<Record<string, unknown>> {
   const res = await fetch(`${API_BASE}/pnr-watches/${watchId}/check`, { method: "POST" });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Check failed"));
-  return res.json();
+  return parseJsonOrThrow(res, "Check failed");
 }
 
 export async function runDuePnrChecks(): Promise<{
@@ -396,8 +378,7 @@ export async function runDuePnrChecks(): Promise<{
   first_error?: string | null;
 }> {
   const res = await fetch(`${API_BASE}/cron/check-pnrs?enforce_due=false`, { method: "POST" });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Batch check failed"));
-  return res.json();
+  return parseJsonOrThrow(res, "Batch check failed");
 }
 
 export async function updatePnrWatchStatus(
@@ -409,26 +390,22 @@ export async function updatePnrWatchStatus(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ status }),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Status update failed"));
+  await ensureOk(res, "Status update failed");
 }
 
 export async function deletePnrWatch(watchId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/pnr-watches/${watchId}`, {
     method: "DELETE",
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Delete failed"));
+  await ensureOk(res, "Delete failed");
 }
 
 export async function listAlerts(): Promise<AlertItem[]> {
-  const res = await fetch(`${API_BASE}/alerts`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load alerts"));
-  return res.json();
+  return fetchJsonOrFallback(`${API_BASE}/alerts`, []);
 }
 
 export async function listJobRuns(): Promise<JobRunItem[]> {
-  const res = await fetch(`${API_BASE}/jobs`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load jobs"));
-  return res.json();
+  return fetchJsonOrFallback(`${API_BASE}/jobs`, []);
 }
 
 export async function startAsyncPriceCheck(payload?: {
@@ -445,20 +422,17 @@ export async function startAsyncPriceCheck(payload?: {
       resume_job_id: payload?.resume_job_id ?? null,
     }),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to start price check"));
-  return res.json();
+  return parseJsonOrThrow(res, "Failed to start price check");
 }
 
 export async function getJobStatus(jobId: string): Promise<JobRunItem> {
   const res = await fetch(`${API_BASE}/jobs/${jobId}`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load job status"));
-  return res.json();
+  return parseJsonOrThrow(res, "Failed to load job status");
 }
 
 export async function cancelJobRun(jobId: string): Promise<JobRunItem> {
   const res = await fetch(`${API_BASE}/jobs/${jobId}/cancel`, { method: "POST" });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to stop price check"));
-  return res.json();
+  return parseJsonOrThrow(res, "Failed to stop price check");
 }
 
 export interface IndiGoGuardSnapshot {
@@ -515,9 +489,10 @@ export async function getIndiGoSearchTemplates(): Promise<{
   diagnostic_capture_enabled: boolean;
   templates: Record<string, SearchTemplateSummary>;
 }> {
-  const res = await fetch(`${API_BASE}/connectors/indigo/search-template`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load search templates"));
-  return res.json();
+  return fetchJsonOrFallback(`${API_BASE}/connectors/indigo/search-template`, {
+    diagnostic_capture_enabled: false,
+    templates: {},
+  });
 }
 
 export async function toggleIndiGoDiagnosticCapture(enabled: boolean): Promise<{
@@ -530,8 +505,7 @@ export async function toggleIndiGoDiagnosticCapture(enabled: boolean): Promise<{
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enabled }),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to toggle diagnostic capture"));
-  return res.json();
+  return parseJsonOrThrow(res, "Failed to toggle diagnostic capture");
 }
 
 export async function runIndiGoKeepalive(): Promise<{
@@ -539,26 +513,25 @@ export async function runIndiGoKeepalive(): Promise<{
   guard: IndiGoGuardSnapshot;
 }> {
   const res = await fetch(`${API_BASE}/connectors/indigo/keepalive`, { method: "POST" });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Session keepalive failed"));
-  return res.json();
+  return parseJsonOrThrow(res, "Session keepalive failed");
 }
 
-export async function getIndiGoGuardStatus(): Promise<IndiGoGuardSnapshot> {
-  const res = await fetch(`${API_BASE}/connectors/indigo/guard-status`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load IndiGo guard status"));
-  return res.json();
+export async function getIndiGoGuardStatus(): Promise<IndiGoGuardSnapshot | null> {
+  return fetchJsonOrFallback<IndiGoGuardSnapshot | null>(
+    `${API_BASE}/connectors/indigo/guard-status`,
+    null
+  );
 }
 
 export async function resetIndiGoCooldown(): Promise<IndiGoGuardSnapshot> {
   const res = await fetch(`${API_BASE}/connectors/indigo/reset-cooldown`, { method: "POST" });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to reset IndiGo cooldown"));
-  return res.json();
+  return parseJsonOrThrow(res, "Failed to reset IndiGo cooldown");
 }
 
 export async function inspectIndiGoManageBooking(payload: {
   pnr: string;
   last_name: string;
-  account_role?: "main_pnr" | "search_pricing";
+  account_role?: PortalAccountRole;
 }): Promise<{
   result: { pnr: string; last_name: string; url: string; captured_events: unknown[] };
   guard: IndiGoGuardSnapshot;
@@ -568,8 +541,7 @@ export async function inspectIndiGoManageBooking(payload: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Manage booking inspection failed"));
-  return res.json();
+  return parseJsonOrThrow(res, "Manage booking inspection failed");
 }
 
 export interface TenantConfig {
@@ -656,6 +628,27 @@ export function formatMinorCurrency(minorAmount: number | null | undefined, curr
   }
 }
 
+const EMPTY_PRICE_WATCH_RESPONSE: PriceWatchListResponse = {
+  tenant: {
+    id: "default_agency",
+    slug: "default",
+    name: "Agency",
+    price_watch_enabled: true,
+    subscription_status: "active",
+    default_min_savings_amount: 0,
+    default_min_savings_pct: 0,
+  },
+  kpis: {
+    total_count: 0,
+    active_count: 0,
+    price_dropped_count: 0,
+    failing_count: 0,
+    paused_count: 0,
+    total_potential_savings_minor: 0,
+  },
+  items: [],
+};
+
 export async function listSaaSPriceWatches(
   status?: string,
   q?: string
@@ -664,17 +657,17 @@ export async function listSaaSPriceWatches(
   if (status && status !== "all") params.set("status", status);
   if (q && q.trim()) params.set("q", q.trim());
   const qs = params.toString();
-  const res = await fetch(`${API_BASE}/price-watches${qs ? `?${qs}` : ""}`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load price watches"));
-  return res.json();
+  return fetchJsonOrFallback(
+    `${API_BASE}/price-watches${qs ? `?${qs}` : ""}`,
+    EMPTY_PRICE_WATCH_RESPONSE
+  );
 }
 
 export async function recheckSaaSPriceWatch(
   watchId: string
 ): Promise<{ watch: SaaSPriceWatchItem; evaluation?: Record<string, unknown>; error?: string }> {
   const res = await fetch(`${API_BASE}/price-watches/${watchId}/recheck`, { method: "POST" });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Re-check failed"));
-  return res.json();
+  return parseJsonOrThrow(res, "Re-check failed");
 }
 
 export async function reviewSaaSPriceWatch(
@@ -687,8 +680,7 @@ export async function reviewSaaSPriceWatch(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ verdict, note: note ?? null }),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Saving review failed"));
-  return res.json();
+  return parseJsonOrThrow(res, "Saving review failed");
 }
 
 export async function updateSaaSPriceWatchStatus(
@@ -700,21 +692,19 @@ export async function updateSaaSPriceWatchStatus(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action }),
   });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Status update failed"));
-  return res.json();
+  return parseJsonOrThrow(res, "Status update failed");
 }
 
 export async function listPriceWatchSnapshots(
   watchId: string
 ): Promise<PriceWatchSnapshotItem[]> {
   const res = await fetch(`${API_BASE}/price-watches/${watchId}/snapshots`);
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load fare snapshots"));
-  return res.json();
+  return parseJsonOrThrow(res, "Failed to load fare snapshots");
 }
 
 export async function deleteSaaSPriceWatch(watchId: string): Promise<void> {
   const res = await fetch(`${API_BASE}/price-watches/${watchId}`, { method: "DELETE" });
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to delete watch"));
+  await ensureOk(res, "Failed to delete watch");
 }
 
 export async function runPriceWatchSchedulerTick(enforceDue = false): Promise<{
@@ -730,6 +720,5 @@ export async function runPriceWatchSchedulerTick(enforceDue = false): Promise<{
     `${API_BASE}/price-watches/scheduler/tick?enforce_due=${enforceDue ? "true" : "false"}`,
     { method: "POST" }
   );
-  if (!res.ok) throw new Error(await readErrorMessage(res, "Scheduler tick failed"));
-  return res.json();
+  return parseJsonOrThrow(res, "Scheduler tick failed");
 }

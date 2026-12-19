@@ -28,10 +28,8 @@ import {
   listAlerts,
   listConnectors,
   listJobRuns,
-  listNdcConnections,
   listPriceWatchSnapshots,
   listSaaSPriceWatches,
-  NdcConnectionPublic,
   OtpChallenge,
   OtpRequiredError,
   PriceWatchKpis,
@@ -45,8 +43,6 @@ import {
   getReportInboxStatus,
   ReportInboxStatus,
   startAsyncPriceCheck,
-  syncMainAccountPnrs,
-  syncNdcPnrs,
   TenantConfig,
   updateSaaSPriceWatchStatus,
 } from "../lib/api";
@@ -97,7 +93,6 @@ export function PriceWatchPage() {
   const [tenant, setTenant] = useState<TenantConfig | null>(null);
   const [guardSnap, setGuardSnap] = useState<IndiGoGuardSnapshot | null>(null);
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
-  const [ndcConnections, setNdcConnections] = useState<NdcConnectionPublic[]>([]);
   const [connectors, setConnectors] = useState<ConnectorPublic[]>([]);
   const [jobs, setJobs] = useState<JobRunItem[]>([]);
 
@@ -139,10 +134,9 @@ export function PriceWatchPage() {
 
   async function refresh() {
     try {
-      const [pwResp, a, ndc, c, j, guard] = await Promise.all([
+      const [pwResp, a, c, j, guard] = await Promise.all([
         listSaaSPriceWatches(),
         listAlerts(),
-        listNdcConnections(),
         listConnectors(),
         listJobRuns(),
         getIndiGoGuardStatus(),
@@ -151,8 +145,7 @@ export function PriceWatchPage() {
       setKpis(pwResp.kpis);
       setTenant(pwResp.tenant);
       setAlerts(a);
-      setNdcConnections(ndc);
-      setConnectors(c);
+      setConnectors(c.filter((item) => item.account_role === "search_pricing"));
       setJobs(j);
       setGuardSnap(guard);
       if (j[0]?.status === "running") {
@@ -175,7 +168,7 @@ export function PriceWatchPage() {
         const status = await getReportInboxStatus();
         if (cancelled) return;
         setInbox(status);
-        const stamp = status.last_import?.imported_at ?? null;
+        const stamp = status?.last_import?.imported_at ?? null;
         if (lastInboxImport.current !== undefined && stamp !== lastInboxImport.current) {
           await refresh();
         }
@@ -253,42 +246,11 @@ export function PriceWatchPage() {
     };
   }, [activeJob?.id, activeJob?.status]);
 
-  const ndcConnected = ndcConnections.some((n) => n.status === "connected");
-  const portalBookingConnected = connectors.some(
-    (c) => c.account_role === "main_pnr" && (c.status === "connected" || c.imap_auto_otp)
-  );
   const portalSearchConnected = connectors.some(
     (c) => c.account_role === "search_pricing" && (c.status === "connected" || c.imap_auto_otp)
   );
-  const hasAnyFareSource = ndcConnected || portalBookingConnected || portalSearchConnected;
+  const hasAnyFareSource = portalSearchConnected;
   const latestJob = jobs[0];
-
-  async function handleSyncPnrs() {
-    setBusy(true);
-    setError(null);
-    setStatusMessage(null);
-    try {
-      if (ndcConnected) {
-        const res = await syncNdcPnrs();
-        setStatusMessage(
-          `Synced ${res.fetched} PNR(s) via IndiGo NDC API (${res.newly_enrolled} new).`
-        );
-      } else {
-        const res = await syncMainAccountPnrs();
-        setStatusMessage(describePnrReportSync(res, "Main account sync"));
-      }
-      await refresh();
-    } catch (err) {
-      if (err instanceof OtpRequiredError) {
-        setOtpChallenge(err.challenge);
-        setPendingRetry(() => handleSyncPnrs);
-        return;
-      }
-      setError(err instanceof Error ? err.message : "PNR sync failed");
-    } finally {
-      setBusy(false);
-    }
-  }
 
   async function handleImportReport(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -523,17 +485,6 @@ export function PriceWatchPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {inbox?.main_account_automation !== false && (
-          <button
-            type="button"
-            disabled={busy || activeJob?.status === "running"}
-            onClick={handleSyncPnrs}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
-            Sync PNRs
-          </button>
-          )}
           <input
             ref={reportInputRef}
             type="file"
@@ -692,10 +643,10 @@ export function PriceWatchPage() {
           </div>
         )}
 
-      {inbox && !inbox.main_account_automation && (
+      {inbox && (
         <div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-700">
-          <span className="font-semibold">Bookings:</span> download the Transaction Report in your
-          normal Chrome (Agent Portal &rarr; My Report).{" "}
+          <span className="font-semibold">Bookings:</span> upload your IndiGo Transaction Report CSV
+          or configure an automated import folder.{" "}
           {inbox.enabled ? (
             <>
               It is imported automatically from <span className="font-mono">{inbox.folder}</span>.{" "}
@@ -844,7 +795,7 @@ export function PriceWatchPage() {
         {visibleWatches.length === 0 ? (
           <div className="rounded-2xl border border-slate-200/90 bg-slate-50/50 p-8 text-center text-sm text-slate-500">
             {watches.length === 0
-              ? 'No monitored bookings yet. Connect a supplier and click "Sync PNRs".'
+              ? 'No monitored bookings yet. Upload a Transaction Report CSV to start watching PNRs.'
               : "No Price Watch cards match your current tab or search query."}
           </div>
         ) : (
