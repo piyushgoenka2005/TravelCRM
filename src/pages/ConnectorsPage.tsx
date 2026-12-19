@@ -1,19 +1,11 @@
 import { FormEvent, useEffect, useState } from "react";
-import { Globe, KeyRound, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { KeyRound, ShieldCheck } from "lucide-react";
 import { OtpPromptModal } from "../components/OtpPromptModal";
 import {
   connectIndigo,
   ConnectorPublic,
-  getIndiGoGuardStatus,
-  getIndiGoSearchTemplates,
-  IndiGoGuardSnapshot,
-  inspectIndiGoManageBooking,
   listConnectors,
   OtpChallenge,
-  resetIndiGoCooldown,
-  runIndiGoKeepalive,
-  SearchTemplateSummary,
-  toggleIndiGoDiagnosticCapture,
 } from "../lib/api";
 
 function formatStatusLabel(status?: string): string {
@@ -52,22 +44,10 @@ export function ConnectorsPage() {
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const [guardSnap, setGuardSnap] = useState<IndiGoGuardSnapshot | null>(null);
-  const [searchTemplates, setSearchTemplates] = useState<Record<string, SearchTemplateSummary>>({});
-  const [guardBusy, setGuardBusy] = useState(false);
-  const [mbPnr, setMbPnr] = useState("");
-  const [mbLastName, setMbLastName] = useState("");
-
   async function refresh() {
     try {
-      const [portal, guard, tplResp] = await Promise.all([
-        listConnectors(),
-        getIndiGoGuardStatus(),
-        getIndiGoSearchTemplates().catch(() => null),
-      ]);
+      const portal = await listConnectors();
       setConnectors(portal.filter((c) => c.account_role === "search_pricing"));
-      setGuardSnap(guard);
-      if (tplResp) setSearchTemplates(tplResp.templates);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load suppliers");
     }
@@ -162,346 +142,100 @@ export function ConnectorsPage() {
         </div>
       )}
 
-      {/* Server-Side Web Relay: Isolated Chromium & Anti-Block Guard */}
-      <div className="rounded-2xl border border-emerald-200/90 bg-emerald-50/30 p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white">
-              <Globe className="h-5 w-5" />
-            </span>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-base font-bold text-slate-900">
-                  IndiGo Isolated Web Session &amp; Anti-Block Guard
-                </h3>
-                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-                  Max 1 Concurrent · {guardSnap?.rate_limiter.max_per_minute ?? 3}/min ·{" "}
-                  {guardSnap?.rate_limiter.max_per_hour ?? 60}/hr · fetchInPage Ready
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-slate-600">
-                Runs inside isolated persistent browser contexts (
-                <code>{guardSnap?.session_partition ?? "persist:b2c-indigo"}</code>) with stealth
-                fetch/XHR response relay, cooldown jitter, 403/429 circuit breaker, and manual web
-                OTP modal handling.
+      {/* 4-Column Supplier Grid: Column 1 = IndiGo Search Account */}
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-slate-50/60 p-5">
+          <div>
+            <div className="flex items-start justify-between gap-2">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-50 text-orange-600">
+                <KeyRound className="h-5 w-5" />
+              </span>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                  searchConnector?.status === "connected"
+                    ? "bg-emerald-50 text-emerald-700"
+                    : searchConnector?.status === "awaiting_otp"
+                      ? "bg-amber-50 text-amber-700"
+                      : searchConnector?.status === "error"
+                        ? "bg-red-50 text-red-700"
+                        : "bg-slate-200/70 text-slate-600"
+                }`}
+              >
+                {formatStatusLabel(searchConnector?.status)}
+              </span>
+            </div>
+
+            <div className="mt-3.5">
+              <h3 className="text-sm font-bold text-slate-900">IndiGo Search Account</h3>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                Secondary IndiGo agent account used exclusively for live flight searches and Price
+                Watch fare comparisons.
               </p>
             </div>
+
+            {searchConnector && (
+              <div className="mt-3.5 space-y-1 rounded-xl border border-slate-200/80 bg-white p-3 text-xs text-slate-700">
+                <div className="truncate">
+                  Login ID: <strong>{searchConnector.login_id}</strong>
+                </div>
+                <div className="truncate">
+                  OTP Gmail: <strong>{searchConnector.otp_email_id}</strong>
+                </div>
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      searchConnector.imap_auto_otp
+                        ? "bg-emerald-50 text-emerald-700"
+                        : "bg-slate-100 text-slate-500"
+                    }`}
+                  >
+                    {searchConnector.imap_auto_otp ? "Auto-OTP Active" : "Manual OTP only"}
+                  </span>
+                  {searchConnector.has_proxy && searchConnector.proxy_masked && (
+                    <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-[#5B4CE4]">
+                      Proxy {searchConnector.proxy_masked}
+                    </span>
+                  )}
+                </div>
+                {searchConnector.last_keepalive_at && (
+                  <div className="text-[11px] text-slate-500">
+                    Keepalive: <strong>{formatIstTime(searchConnector.last_keepalive_at)}</strong>
+                  </div>
+                )}
+                {searchConnector.last_error && (
+                  <div className="pt-1 text-red-600">{searchConnector.last_error}</div>
+                )}
+              </div>
+            )}
           </div>
 
-          <span
-            className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-              guardSnap?.circuit_breaker.state === "open"
-                ? "bg-red-100 text-red-700"
-                : guardSnap?.status === "connected"
-                  ? "bg-emerald-100 text-emerald-800"
-                  : guardSnap?.status === "awaiting_otp"
-                    ? "bg-amber-100 text-amber-800"
-                    : "bg-slate-200/70 text-slate-600"
-            }`}
-          >
-            {guardSnap?.circuit_breaker.state === "open"
-              ? guardSnap.circuit_breaker.status_label
-              : (guardSnap?.status ?? "idle")}
-          </span>
-        </div>
-
-        <div className="mt-4 space-y-3">
-          {guardSnap && (
-            <div className="grid gap-2 rounded-xl border border-slate-200/80 bg-white p-3.5 text-xs text-slate-700 sm:grid-cols-4">
-              <div>
-                Queue: <strong>{guardSnap.rate_limiter.queued_live}</strong> live /{" "}
-                <strong>{guardSnap.rate_limiter.queued_background}</strong> bg
-              </div>
-              <div>
-                Quota:{" "}
-                <strong>
-                  {guardSnap.rate_limiter.requests_last_minute}/
-                  {guardSnap.rate_limiter.max_per_minute}
-                </strong>{" "}
-                min ·{" "}
-                <strong>
-                  {guardSnap.rate_limiter.requests_last_hour}/{guardSnap.rate_limiter.max_per_hour}
-                </strong>{" "}
-                hr
-              </div>
-              <div>
-                Breaker:{" "}
-                <strong
-                  className={
-                    guardSnap.circuit_breaker.state === "open"
-                      ? "text-red-600"
-                      : "text-emerald-700"
-                  }
-                >
-                  {guardSnap.circuit_breaker.state}
-                </strong>
-                {guardSnap.circuit_breaker.remaining_cooldown_ms > 0
-                  ? ` (${Math.ceil(guardSnap.circuit_breaker.remaining_cooldown_ms / 60000)}m)`
-                  : ""}
-              </div>
-              <div>
-                Captured APIs: <strong>{guardSnap.recent_captured_count}</strong>
-              </div>
-              {guardSnap.status_message && (
-                <div className="text-slate-600 sm:col-span-4">{guardSnap.status_message}</div>
-              )}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="mt-4 flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={guardBusy}
-              onClick={async () => {
-                setGuardBusy(true);
-                setError(null);
-                try {
-                  const snap = await getIndiGoGuardStatus();
-                  setGuardSnap(snap);
-                  if (!snap) {
-                    setError("No backend API connected yet (frontend-only mode).");
-                  }
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : "Failed to refresh guard status");
-                } finally {
-                  setGuardBusy(false);
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              onClick={openForm}
+              className="w-full rounded-xl bg-[#5B4CE4] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0]"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${guardBusy ? "animate-spin" : ""}`} />
-              Refresh Guard Status
+              {searchConnector ? "Update Credentials" : "Connect IndiGo"}
             </button>
-
-            <button
-              type="button"
-              disabled={guardBusy}
-              onClick={async () => {
-                setGuardBusy(true);
-                setError(null);
-                try {
-                  const res = await runIndiGoKeepalive();
-                  setGuardSnap(res.guard);
-                  setNotice(
-                    res.outcomes.length > 0
-                      ? `Keepalive ran: ${res.outcomes.map((o) => `${o.role}=${o.status}`).join(", ")}`
-                      : "No connected portal sessions needed keepalive."
-                  );
-                  await refresh();
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : "Keepalive check failed");
-                } finally {
-                  setGuardBusy(false);
-                }
-              }}
-              className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-            >
-              Session Keepalive
-            </button>
-
-            <button
-              type="button"
-              disabled={guardBusy}
-              onClick={async () => {
-                setGuardBusy(true);
-                setError(null);
-                try {
-                  const next = !guardSnap?.diagnostic_capture_enabled;
-                  const res = await toggleIndiGoDiagnosticCapture(next);
-                  setGuardSnap(res.guard);
-                  setSearchTemplates(res.templates);
-                  setNotice(
-                    next
-                      ? "Diagnostic search request capture enabled for next search."
-                      : "Diagnostic search request capture turned off."
-                  );
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : "Failed to toggle capture");
-                } finally {
-                  setGuardBusy(false);
-                }
-              }}
-              className={`rounded-xl border px-3.5 py-2 text-xs font-semibold disabled:opacity-60 ${
-                guardSnap?.diagnostic_capture_enabled
-                  ? "border-amber-300 bg-amber-50 text-amber-800"
-                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-              }`}
-            >
-              {guardSnap?.diagnostic_capture_enabled
-                ? "Capture 1 Search: ON"
-                : "Capture 1 Search"}
-            </button>
-
-            {guardSnap?.circuit_breaker.state === "open" && (
+            {searchConnector && searchConnector.status !== "connected" && (
               <button
                 type="button"
-                disabled={guardBusy}
-                onClick={async () => {
-                  setGuardBusy(true);
+                onClick={() => {
+                  setOtpChallenge({
+                    account_role: "search_pricing",
+                    otp_email_id: searchConnector.otp_email_id,
+                    login_id: searchConnector.login_id,
+                    message: `Enter OTP sent to ${searchConnector.otp_email_id}`,
+                  });
+                  setShowForm(false);
                   setError(null);
-                  try {
-                    const snap = await resetIndiGoCooldown();
-                    setGuardSnap(snap);
-                    setNotice("Circuit breaker cooldown cleared.");
-                  } catch (err) {
-                    setError(err instanceof Error ? err.message : "Failed to reset cooldown");
-                  } finally {
-                    setGuardBusy(false);
-                  }
                 }}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60"
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
               >
-                <ShieldAlert className="h-3.5 w-3.5" />
-                Reset Cooldown
+                Enter OTP
               </button>
             )}
           </div>
-
-          {Object.keys(searchTemplates).length > 0 && (
-            <div className="rounded-xl border border-slate-200/80 bg-white p-3 text-[11px] text-slate-600">
-              <div className="font-semibold text-slate-800">
-                Captured fetchInPage Templates ({Object.keys(searchTemplates).join(", ")})
-              </div>
-              {Object.values(searchTemplates).map((tpl) => (
-                <div key={tpl.host} className="mt-1 font-mono text-[10px] text-slate-500">
-                  {tpl.method} {tpl.url} ({tpl.captured_at ? formatIstTime(tpl.captured_at) : "cached"})
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2 pt-1">
-            <input
-              value={mbPnr}
-              onChange={(e) => setMbPnr(e.target.value)}
-              placeholder="PNR (e.g. Q7C9KL)"
-              className="w-36 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs focus:border-[#5B4CE4] focus:outline-none"
-            />
-            <input
-              value={mbLastName}
-              onChange={(e) => setMbLastName(e.target.value)}
-              placeholder="Surname / Email"
-              className="w-44 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs focus:border-[#5B4CE4] focus:outline-none"
-            />
-            <button
-              type="button"
-              disabled={guardBusy || !mbPnr.trim() || !mbLastName.trim()}
-              onClick={async () => {
-                setGuardBusy(true);
-                setError(null);
-                setNotice(null);
-                try {
-                  const res = await inspectIndiGoManageBooking({
-                    pnr: mbPnr.trim(),
-                    last_name: mbLastName.trim(),
-                  });
-                  setGuardSnap(res.guard);
-                  setNotice(
-                    `Checked ${res.result.pnr} via Edit-Booking (${res.result.captured_events.length} recent API events).`
-                  );
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : "Manage Booking check failed");
-                } finally {
-                  setGuardBusy(false);
-                }
-              }}
-              className="rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-            >
-              Inspect Edit-Booking
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* IndiGo Search Account */}
-      <div className="rounded-2xl border border-slate-200/90 bg-slate-50/60 p-5">
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-orange-50 text-orange-600">
-              <KeyRound className="h-5 w-5" />
-            </span>
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">IndiGo Search Account</h3>
-              <p className="mt-1 text-xs text-slate-500">
-                Secondary IndiGo agent account used exclusively for live flight searches and Price
-                Watch fare comparisons so your main booking account stays untouched.
-              </p>
-            </div>
-          </div>
-          <span
-            className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-              searchConnector?.status === "connected"
-                ? "bg-emerald-50 text-emerald-700"
-                : searchConnector?.status === "awaiting_otp"
-                  ? "bg-amber-50 text-amber-700"
-                  : searchConnector?.status === "error"
-                    ? "bg-red-50 text-red-700"
-                    : "bg-slate-200/70 text-slate-600"
-            }`}
-          >
-            {formatStatusLabel(searchConnector?.status)}
-          </span>
-        </div>
-
-        {searchConnector && (
-          <div className="mt-4 space-y-1 rounded-xl border border-slate-200/80 bg-white p-3.5 text-xs text-slate-700">
-            <div>
-              Login ID: <strong>{searchConnector.login_id}</strong>
-            </div>
-            <div>
-              OTP Gmail: <strong>{searchConnector.otp_email_id}</strong>{" "}
-              <span
-                className={`ml-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                  searchConnector.imap_auto_otp
-                    ? "bg-emerald-50 text-emerald-700"
-                    : "bg-slate-100 text-slate-500"
-                }`}
-              >
-                {searchConnector.imap_auto_otp ? "Auto-OTP Active" : "Manual OTP only"}
-              </span>
-              {searchConnector.has_proxy && searchConnector.proxy_masked && (
-                <span className="ml-1.5 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-[#5B4CE4]">
-                  Proxy {searchConnector.proxy_masked}
-                </span>
-              )}
-            </div>
-            {searchConnector.last_keepalive_at && (
-              <div className="text-[11px] text-slate-500">
-                Last Keepalive: <strong>{formatIstTime(searchConnector.last_keepalive_at)}</strong>
-              </div>
-            )}
-            {searchConnector.last_error && (
-              <div className="pt-1 text-red-600">{searchConnector.last_error}</div>
-            )}
-          </div>
-        )}
-
-        <div className="mt-4 flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={openForm}
-            className="rounded-xl bg-[#5B4CE4] px-4 py-2 text-xs font-semibold text-white hover:bg-[#4a3cd0]"
-          >
-            {searchConnector ? "Update Search Credentials" : "Connect IndiGo Search Account"}
-          </button>
-          {searchConnector && searchConnector.status !== "connected" && (
-            <button
-              type="button"
-              onClick={() => {
-                setOtpChallenge({
-                  account_role: "search_pricing",
-                  otp_email_id: searchConnector.otp_email_id,
-                  login_id: searchConnector.login_id,
-                  message: `Enter OTP sent to ${searchConnector.otp_email_id}`,
-                });
-                setShowForm(false);
-                setError(null);
-              }}
-              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Enter OTP
-            </button>
-          )}
         </div>
       </div>
 
@@ -588,7 +322,7 @@ export function ConnectorsPage() {
 
       <OtpPromptModal
         challenge={otpChallenge}
-        timeoutSeconds={guardSnap?.otp_timeout_seconds ?? 180}
+        timeoutSeconds={180}
         onClose={() => setOtpChallenge(null)}
         onVerified={async () => {
           setOtpChallenge(null);

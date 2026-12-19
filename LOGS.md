@@ -1181,3 +1181,22 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
   - `c:\Users\goenk\Desktop\Travelcrm\src\pages\HomePage.tsx`, `c:\Users\goenk\Desktop\Travelcrm\src\pages\PriceWatchPage.tsx`, and `c:\Users\goenk\Desktop\Travelcrm\src\components\PriceWatchUnpaidBanner.tsx`: removed NDC and primary-account references/sync buttons while preserving flight search, price watch UI, and transaction report CSV upload UI.
 - Verification:
   - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 6.99s`).
+
+## Iteration 54 — Remove IndiGo isolated web session guard panel and arrange Suppliers in a 4-column grid
+
+### Last update
+
+`2026-12-19 13:55 IST` · Commit: `pending-push` — `Reset to clean frontend-only starter with 4-col Suppliers IndiGo card`
+
+### Expected change and Functioning
+
+- Remove the `IndiGo Isolated Web Session & Anti-Block Guard` section from `ConnectorsPage.tsx`.
+- Render the `IndiGo Search Account` card inside column 1 of a responsive 4-column grid (`grid gap-4 sm:grid-cols-2 lg:grid-cols-4`) and push the clean frontend state to `origin/main`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\src\pages\ConnectorsPage.tsx`:
+  - Removed the `IndiGo Isolated Web Session & Anti-Block Guard` card and unused guard/template state & actions (`getIndiGoGuardStatus`, `getIndiGoSearchTemplates`, `runIndiGoKeepalive`, `toggleIndiGoDiagnosticCapture`, `resetIndiGoCooldown`, `inspectIndiGoManageBooking`).
+  - Placed the `IndiGo Search Account` card in the first slot of a `sm:grid-cols-2 lg:grid-cols-4` 4-column grid with compact vertical card layout.
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 5.93s`).
