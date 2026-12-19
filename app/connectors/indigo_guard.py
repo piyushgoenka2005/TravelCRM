@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import IntEnum
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
@@ -66,6 +67,17 @@ INDIGO_WHITELISTED_ORIGINS: tuple[str, ...] = (
     "https://api-prod-seat-selection-skyplus6e.goindigo.in",
     "https://api-prod-seat-selection-save-skyplus6e.goindigo.in",
 )
+INDIGO_PARTNER_API_ORIGINS: tuple[str, ...] = ("https://api-6epartner-prod.goindigo.in",)
+
+_SENSITIVE_HEADER_KEYS = {
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "x-api-key",
+    "ocp-apim-subscription-key",
+    "user_key",
+}
+_SEARCH_TEMPLATE_DIR = Path(".playwright_profiles") / "search_templates"
 
 INDIGO_BLOCK_MARKERS: tuple[str, ...] = (
     "access denied",
@@ -92,6 +104,44 @@ def is_whitelisted_indigo_url(raw_url: str) -> bool:
         return False
     origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
     return origin in INDIGO_WHITELISTED_ORIGINS
+
+
+def is_whitelisted_indigo_search_url(raw_url: str) -> bool:
+    """Allow retail SkyPlus origins plus the authenticated 6E Partner search API origin."""
+    if is_whitelisted_indigo_url(raw_url):
+        return True
+    if not raw_url:
+        return False
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError:
+        return False
+    if not parsed.scheme or not parsed.netloc:
+        return False
+    origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return origin in INDIGO_PARTNER_API_ORIGINS
+
+
+def sanitize_search_template(template: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a captured search request template with auth/cookie values redacted."""
+    raw_headers = template.get("headers") or {}
+    clean_headers: dict[str, str] = {}
+    if isinstance(raw_headers, dict):
+        for k, v in raw_headers.items():
+            key_str = str(k)
+            clean_headers[key_str] = (
+                "<redacted>" if key_str.lower() in _SENSITIVE_HEADER_KEYS else str(v)
+            )
+    return {
+        "host": str(template.get("host") or ""),
+        "url": str(template.get("url") or ""),
+        "method": str(template.get("method") or "POST").upper(),
+        "headers": clean_headers,
+        "auth_sources": list(template.get("auth_sources") or []),
+        "body": template.get("body"),
+        "response_status": template.get("response_status"),
+        "captured_at": template.get("captured_at"),
+    }
 
 
 def detect_indigo_block_reason(
@@ -582,6 +632,8 @@ class IndiGoWebGuard:
         self._captured_events: deque[dict[str, Any]] = deque(maxlen=50)
         self._last_status: str = "idle"
         self._status_message: str | None = None
+        self._diagnostic_capture_enabled: bool = False
+        self._search_templates: dict[str, dict[str, Any]] = {}
         self._local = threading.local()
 
     def current_priority(self) -> RequestPriority:
@@ -614,7 +666,7 @@ class IndiGoWebGuard:
 
     def record_captured_event(self, event: dict[str, Any]) -> None:
         url = str(event.get("url") or "")
-        if not is_whitelisted_indigo_url(url):
+        if not is_whitelisted_indigo_search_url(url):
             return
         with self._events_lock:
             self._captured_events.append(
@@ -626,6 +678,72 @@ class IndiGoWebGuard:
                     "captured_at": datetime.now(UTC).isoformat(),
                 }
             )
+
+    def set_diagnostic_capture(self, enabled: bool) -> dict[str, Any]:
+        with self._events_lock:
+            self._diagnostic_capture_enabled = bool(enabled)
+        return self.snapshot()
+
+    def is_diagnostic_capture_enabled(self) -> bool:
+        with self._events_lock:
+            return self._diagnostic_capture_enabled
+
+    def record_search_template(self, host: str, template: dict[str, Any]) -> dict[str, Any]:
+        """Store sanitized flight-search request template for a portal host (`access.goindigo.in`, etc.)."""
+        norm_host = (host or "access.goindigo.in").strip().lower()
+        clean = sanitize_search_template(
+            {
+                **template,
+                "host": norm_host,
+                "captured_at": template.get("captured_at") or datetime.now(UTC).isoformat(),
+            }
+        )
+        with self._events_lock:
+            self._search_templates[norm_host] = clean
+        try:
+            _SEARCH_TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
+            safe_name = "".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in norm_host)
+            (_SEARCH_TEMPLATE_DIR / f"{safe_name}.json").write_text(
+                json.dumps(clean, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            logger.debug("Skipped writing search template %s: %s", norm_host, exc)
+        return clean
+
+    def get_search_template(self, host: str | None = None) -> dict[str, Any] | None:
+        """Return captured sanitized search request template from memory or disk."""
+        norm_host = (host or "").strip().lower()
+        with self._events_lock:
+            if norm_host and norm_host in self._search_templates:
+                return dict(self._search_templates[norm_host])
+            if not norm_host and self._search_templates:
+                first_key = next(iter(self._search_templates))
+                return dict(self._search_templates[first_key])
+        if _SEARCH_TEMPLATE_DIR.is_dir():
+            candidates = (
+                [
+                    _SEARCH_TEMPLATE_DIR
+                    / ("".join(ch if ch.isalnum() or ch in ".-_" else "_" for ch in norm_host) + ".json")
+                ]
+                if norm_host
+                else sorted(_SEARCH_TEMPLATE_DIR.glob("*.json"))
+            )
+            for path in candidates:
+                if path.is_file():
+                    try:
+                        loaded = json.loads(path.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            with self._events_lock:
+                                self._search_templates[str(loaded.get("host") or path.stem)] = loaded
+                            return loaded
+                    except (OSError, ValueError):
+                        continue
+        return None
+
+    def list_search_templates(self) -> dict[str, dict[str, Any]]:
+        self.get_search_template(None)
+        with self._events_lock:
+            return {k: dict(v) for k, v in self._search_templates.items()}
 
     def trip_block(
         self, *, status_code: int | None = None, body_text: str | None = None, reason: str | None = None
@@ -675,6 +793,8 @@ class IndiGoWebGuard:
             "status_message": status_msg,
             "rate_limiter": limiter_snap,
             "circuit_breaker": breaker_snap,
+            "diagnostic_capture_enabled": self._diagnostic_capture_enabled,
+            "captured_search_hosts": sorted(self._search_templates.keys()),
             "recent_captured_count": captured_count,
             "recent_events": recent_events,
         }
@@ -694,3 +814,49 @@ def get_supplier_guard(supplier_code: str = "indigo_6e") -> IndiGoWebGuard:
             guard = IndiGoWebGuard(supplier_code=norm)
             _SUPPLIER_GUARDS[norm] = guard
         return guard
+
+
+_AUTH_LOCKS_GUARD = threading.Lock()
+_AUTH_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+@contextmanager
+def acquire_auth_lock(
+    tenant_id: str = "default_agency",
+    account_role: str = "search_pricing",
+    *,
+    ttl_seconds: float = 45.0,
+) -> Iterator[None]:
+    """Single-flight lock preventing duplicate concurrent IndiGo logins/OTP challenges."""
+    norm_tenant = (tenant_id or "default_agency").strip() or "default_agency"
+    norm_role = (account_role or "search_pricing").strip() or "search_pricing"
+
+    redis_lock = None
+    client = _get_redis_client()
+    if client is not None:
+        try:
+            redis_lock = client.lock(
+                f"pw:authlock:{norm_tenant}:{norm_role}",
+                timeout=max(10, int(ttl_seconds)),
+                blocking_timeout=max(5, int(ttl_seconds)),
+            )
+            redis_lock.acquire(blocking=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Redis auth lock fallback to process lock: %s", exc)
+            redis_lock = None
+
+    with _AUTH_LOCKS_GUARD:
+        local_lock = _AUTH_LOCKS.get((norm_tenant, norm_role))
+        if local_lock is None:
+            local_lock = threading.Lock()
+            _AUTH_LOCKS[(norm_tenant, norm_role)] = local_lock
+
+    with local_lock:
+        try:
+            yield
+        finally:
+            if redis_lock is not None:
+                try:
+                    redis_lock.release()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Redis auth lock release skipped: %s", exc)

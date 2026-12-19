@@ -1,6 +1,8 @@
+import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
@@ -15,8 +17,10 @@ from app.connectors.base import FlightOffer
 from app.connectors.indigo import (
     CONNECTORS,
     IndigoConnector,
+    actor_context,
     analyze_transaction_report_csv,
     extract_otp_from_email,
+    parse_proxy_config,
 )
 from app.connectors.indigo_guard import (
     CircuitOpenError,
@@ -61,6 +65,7 @@ from app.monitor import (
     record_price_watch_failure,
     run_monitoring_cycle,
     run_scheduler_tick,
+    run_session_keepalive_pass,
     start_async_monitoring_job,
     sync_ndc_orders_for_conn,
     sync_portal_report_for_conn,
@@ -123,6 +128,7 @@ class ConnectorConnectRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=200)
     otp_email_id: str = Field(..., min_length=3, max_length=200)
     imap_app_password: str | None = Field(default=None, max_length=200)
+    proxy_url: str | None = Field(default=None, max_length=400)
 
 
 class ConnectorOtpVerifyRequest(BaseModel):
@@ -137,10 +143,16 @@ class ConnectorRoleRequest(BaseModel):
 class ConnectorPublicOut(BaseModel):
     id: str
     vendor_code: str
+    tenant_id: str = "default_agency"
     account_role: str
     login_id: str
     otp_email_id: str
     imap_auto_otp: bool = False
+    has_proxy: bool = False
+    proxy_masked: str | None = None
+    otp_challenge_id: str | None = None
+    otp_challenge_expires_at: datetime | None = None
+    last_keepalive_at: datetime | None = None
     status: str
     last_error: str | None = None
     last_verified_at: datetime | None = None
@@ -335,14 +347,39 @@ def _serialize_ndc_connection(conn: NdcConnection) -> NdcConnectionOut:
     )
 
 
+def _mask_proxy_url(raw_proxy_url: str | None) -> str | None:
+    if not raw_proxy_url:
+        return None
+    try:
+        parsed = urlsplit(raw_proxy_url)
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        auth = "***@" if parsed.username else ""
+        return f"{parsed.scheme or 'http'}://{auth}{host}{port}"
+    except ValueError:
+        return "configured"
+
+
 def _serialize_connection(conn: VendorConnection) -> ConnectorPublicOut:
+    proxy_masked = None
+    if conn.encrypted_proxy_url:
+        try:
+            proxy_masked = _mask_proxy_url(decrypt_secret(conn.encrypted_proxy_url))
+        except Exception:  # noqa: BLE001
+            proxy_masked = "configured"
     return ConnectorPublicOut(
         id=conn.id,
         vendor_code=conn.vendor_code,
+        tenant_id=conn.tenant_id or "default_agency",
         account_role=conn.account_role,
         login_id=conn.login_id,
         otp_email_id=conn.otp_email_id,
         imap_auto_otp=bool(conn.encrypted_imap_app_password),
+        has_proxy=bool(conn.encrypted_proxy_url),
+        proxy_masked=proxy_masked,
+        otp_challenge_id=conn.otp_challenge_id,
+        otp_challenge_expires_at=conn.otp_challenge_expires_at,
+        last_keepalive_at=conn.last_keepalive_at,
         status=conn.status,
         last_error=conn.last_error,
         last_verified_at=conn.last_verified_at,
@@ -354,19 +391,26 @@ def _verify_and_activate_connection(
 ) -> bool:
     """Verify credentials + OTP against Agent Portal connector and save encrypted session."""
     password = decrypt_secret(conn.encrypted_password)
-    try:
-        session_json = connector.verify_login_with_otp(
-            login_id=conn.login_id,
-            password=password,
-            otp_code=otp_code,
-            account_role=conn.account_role,
-        )
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-        conn.status = "error"
-        conn.last_error = str(exc)
-        return False
+    proxy_url = decrypt_secret(conn.encrypted_proxy_url) if conn.encrypted_proxy_url else None
+    with actor_context(tenant_id=conn.tenant_id or "default_agency", proxy_url=proxy_url):
+        try:
+            session_json = connector.verify_login_with_otp(
+                login_id=conn.login_id,
+                password=password,
+                otp_code=otp_code,
+                account_role=conn.account_role,
+            )
+        except CircuitOpenError as exc:
+            conn.last_error = str(exc)
+            return False
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            conn.status = "error"
+            conn.last_error = str(exc)
+            return False
     conn.encrypted_session_data = encrypt_secret(session_json)
     conn.status = "connected"
+    conn.otp_challenge_id = None
+    conn.otp_challenge_expires_at = None
     conn.last_error = None
     conn.last_verified_at = utc_now()
     return True
@@ -400,6 +444,9 @@ def _otp_required_response(exc: PortalOtpRequiredError) -> JSONResponse:
         content={
             "detail": str(exc),
             "otp_required": True,
+            "failure_code": "OTP_REQUIRED",
+            "challenge_id": exc.challenge_id,
+            "expires_at": exc.expires_at.isoformat() if exc.expires_at else None,
             "account_role": exc.account_role,
             "otp_email_id": exc.otp_email_id,
             "login_id": exc.login_id,
@@ -557,8 +604,16 @@ def connect_indigo(
     payload: ConnectorConnectRequest, db: DbSession
 ) -> ConnectorPublicOut:
     """Save Agent Portal credentials + optional Gmail App Password and start OTP login."""
+    if payload.account_role == "main_pnr" and not settings.indigo_main_account_automation:
+        raise HTTPException(status_code=409, detail=MAIN_ACCOUNT_MANUAL_DETAIL)
     email_norm = payload.otp_email_id.strip().lower()
     cleaned_imap = normalize_app_password(payload.imap_app_password or "")
+    cleaned_proxy = (payload.proxy_url or "").strip()
+    if cleaned_proxy:
+        try:
+            parse_proxy_config(cleaned_proxy)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if cleaned_imap and settings.indigo_mode != "fixture":
         try:
             test_gmail_imap(email_norm, cleaned_imap)
@@ -574,11 +629,13 @@ def connect_indigo(
     if existing is None:
         conn = VendorConnection(
             vendor_code="indigo",
+            tenant_id=ensure_default_tenant(db).id,
             account_role=payload.account_role,
             login_id=payload.login_id.strip(),
             encrypted_password=encrypt_secret(payload.password),
             otp_email_id=email_norm,
             encrypted_imap_app_password=encrypt_secret(cleaned_imap) if cleaned_imap else None,
+            encrypted_proxy_url=encrypt_secret(cleaned_proxy) if cleaned_proxy else None,
             status="awaiting_otp",
         )
         db.add(conn)
@@ -589,6 +646,8 @@ def connect_indigo(
         conn.otp_email_id = email_norm
         if cleaned_imap:
             conn.encrypted_imap_app_password = encrypt_secret(cleaned_imap)
+        if payload.proxy_url is not None:
+            conn.encrypted_proxy_url = encrypt_secret(cleaned_proxy) if cleaned_proxy else None
         conn.status = "awaiting_otp"
         conn.last_error = None
 
@@ -596,34 +655,47 @@ def connect_indigo(
     connector = CONNECTORS["indigo"]
     assert isinstance(connector, IndigoConnector)
     started_at = utc_now()
-    try:
-        login_status, session_json, err_msg = connector.start_login(
-            account_role=conn.account_role,
-            login_id=conn.login_id,
-            password=payload.password,
-        )
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-        conn.status = "error"
-        conn.last_error = str(exc)
-    else:
-        if login_status == "connected" and session_json:
-            conn.encrypted_session_data = encrypt_secret(session_json)
-            conn.status = "connected"
-            conn.last_error = None
-            conn.last_verified_at = utc_now()
-        elif login_status == "error":
+    proxy_for_conn = decrypt_secret(conn.encrypted_proxy_url) if conn.encrypted_proxy_url else None
+    with actor_context(tenant_id=conn.tenant_id or "default_agency", proxy_url=proxy_for_conn):
+        try:
+            login_status, session_json, err_msg = connector.start_login(
+                account_role=conn.account_role,
+                login_id=conn.login_id,
+                password=payload.password,
+            )
+        except CircuitOpenError as exc:
+            db.rollback()
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
             conn.status = "error"
-            conn.last_error = err_msg or "IndiGo login failed."
+            conn.otp_challenge_id = None
+            conn.otp_challenge_expires_at = None
+            conn.last_error = str(exc)
         else:
-            conn.status = "awaiting_otp"
-            conn.last_error = None
-            completed = _try_complete_connection_with_otp(db, conn, connector)
-            if not completed and conn.encrypted_imap_app_password and settings.indigo_mode != "fixture":
-                captured_code = wait_and_capture_otp(
-                    db, conn, started_at=started_at, max_wait_seconds=32
-                )
-                if captured_code:
-                    _verify_and_activate_connection(conn, connector, captured_code)
+            if login_status == "connected" and session_json:
+                conn.encrypted_session_data = encrypt_secret(session_json)
+                conn.status = "connected"
+                conn.otp_challenge_id = None
+                conn.otp_challenge_expires_at = None
+                conn.last_error = None
+                conn.last_verified_at = utc_now()
+            elif login_status == "error":
+                conn.status = "error"
+                conn.otp_challenge_id = None
+                conn.otp_challenge_expires_at = None
+                conn.last_error = err_msg or "IndiGo login failed."
+            else:
+                conn.status = "awaiting_otp"
+                conn.otp_challenge_id = uuid.uuid4().hex[:16]
+                conn.otp_challenge_expires_at = utc_now() + timedelta(seconds=180)
+                conn.last_error = None
+                completed = _try_complete_connection_with_otp(db, conn, connector)
+                if not completed and conn.encrypted_imap_app_password and settings.indigo_mode != "fixture":
+                    captured_code = wait_and_capture_otp(
+                        db, conn, started_at=started_at, max_wait_seconds=32
+                    )
+                    if captured_code:
+                        _verify_and_activate_connection(conn, connector, captured_code)
 
     db.commit()
     db.refresh(conn)
@@ -650,28 +722,41 @@ def retrigger_indigo_otp(
     connector = CONNECTORS["indigo"]
     assert isinstance(connector, IndigoConnector)
     password = decrypt_secret(conn.encrypted_password)
-    try:
-        login_status, session_json, err_msg = connector.start_login(
-            account_role=conn.account_role,
-            login_id=conn.login_id,
-            password=password,
-        )
-    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
-        conn.status = "error"
-        conn.last_error = str(exc)
-        db.commit()
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    proxy_for_conn = decrypt_secret(conn.encrypted_proxy_url) if conn.encrypted_proxy_url else None
+    with actor_context(tenant_id=conn.tenant_id or "default_agency", proxy_url=proxy_for_conn):
+        try:
+            login_status, session_json, err_msg = connector.start_login(
+                account_role=conn.account_role,
+                login_id=conn.login_id,
+                password=password,
+            )
+        except CircuitOpenError as exc:
+            db.rollback()
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            conn.status = "error"
+            conn.otp_challenge_id = None
+            conn.otp_challenge_expires_at = None
+            conn.last_error = str(exc)
+            db.commit()
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     if login_status == "connected" and session_json:
         conn.encrypted_session_data = encrypt_secret(session_json)
         conn.status = "connected"
+        conn.otp_challenge_id = None
+        conn.otp_challenge_expires_at = None
         conn.last_error = None
         conn.last_verified_at = utc_now()
     elif login_status == "error":
         conn.status = "error"
+        conn.otp_challenge_id = None
+        conn.otp_challenge_expires_at = None
         conn.last_error = err_msg or "IndiGo login failed."
     else:
         conn.status = "awaiting_otp"
+        conn.otp_challenge_id = uuid.uuid4().hex[:16]
+        conn.otp_challenge_expires_at = utc_now() + timedelta(seconds=180)
         conn.last_error = f"OTP sent to {conn.otp_email_id}."
 
     db.commit()
@@ -721,6 +806,37 @@ def reset_indigo_cooldown() -> dict:
     indigo_guard.circuit_breaker.reset_manual()
     indigo_guard.set_status("idle", "Cooldown manually cleared by operator.")
     return indigo_guard.snapshot()
+
+
+class DiagnosticCaptureToggleRequest(BaseModel):
+    enabled: bool = True
+
+
+@app.get("/api/v1/connectors/indigo/search-template")
+def get_indigo_search_templates() -> dict:
+    """Return captured sanitized flight-search request templates per IndiGo host."""
+    return {
+        "diagnostic_capture_enabled": indigo_guard.is_diagnostic_capture_enabled(),
+        "templates": indigo_guard.list_search_templates(),
+    }
+
+
+@app.post("/api/v1/connectors/indigo/capture-search-template")
+def toggle_indigo_search_capture(payload: DiagnosticCaptureToggleRequest) -> dict:
+    """Enable/disable one-time diagnostic capture of live IndiGo flight search requests."""
+    snap = indigo_guard.set_diagnostic_capture(payload.enabled)
+    return {
+        "diagnostic_capture_enabled": indigo_guard.is_diagnostic_capture_enabled(),
+        "templates": indigo_guard.list_search_templates(),
+        "guard": snap,
+    }
+
+
+@app.post("/api/v1/connectors/indigo/keepalive")
+def trigger_indigo_keepalive(db: DbSession) -> dict:
+    """Ping idle connected IndiGo portal sessions to keep session cookies fresh."""
+    outcomes = run_session_keepalive_pass(db, force=True)
+    return {"outcomes": outcomes, "guard": indigo_guard.snapshot()}
 
 
 class ManageBookingInspectRequest(BaseModel):
@@ -809,6 +925,8 @@ def receive_inbound_email(
 @app.post("/api/v1/connectors/indigo/sync-pnrs")
 def sync_pnrs_from_main_account(db: DbSession) -> dict:
     """Fallback ingestion: auto-fetch PNRs using Agent Portal main_pnr Playwright account."""
+    if not settings.indigo_main_account_automation:
+        raise HTTPException(status_code=409, detail=MAIN_ACCOUNT_MANUAL_DETAIL)
     main_conn = db.scalar(
         select(VendorConnection).where(
             VendorConnection.vendor_code == "indigo",
@@ -827,6 +945,19 @@ def sync_pnrs_from_main_account(db: DbSession) -> dict:
         return _otp_required_response(exc)
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+MAIN_ACCOUNT_MANUAL_DETAIL = (
+    "The main booking account is not automated: IndiGo refuses logins from the automated browser. Download the Transaction Report (Agent Portal -> My Report) in your normal Chrome; the app imports it from Downloads automatically."
+)
+
+
+@app.get("/api/v1/connectors/indigo/report-inbox")
+def report_inbox_status() -> dict:
+    """Where downloaded Transaction Reports are picked up from, and the last import."""
+    from app.report_inbox import get_status
+
+    return {**get_status(), "main_account_automation": settings.indigo_main_account_automation}
 
 
 @app.post("/api/v1/connectors/indigo/import-transaction-report")
@@ -1019,8 +1150,8 @@ def delete_pnr_watch(watch_id: str, db: DbSession) -> dict[str, str]:
     return {"status": "deleted"}
 
 
-@app.post("/api/v1/pnr-watches/{watch_id}/check")
-def check_single_pnr(watch_id: str, db: DbSession) -> dict:
+@app.post("/api/v1/pnr-watches/{watch_id}/check", response_model=None)
+def check_single_pnr(watch_id: str, db: DbSession) -> dict | JSONResponse:
     watch = db.get(PnrWatch, watch_id)
     if watch is None:
         raise HTTPException(status_code=404, detail="PNR watch not found")
@@ -1037,15 +1168,22 @@ def check_single_pnr(watch_id: str, db: DbSession) -> dict:
                 cabin=watch.cabin,
                 corporate_code=watch.corporate_code,
                 flight_number=watch.flight_number,
-                passenger_count=watch.pax_count,
+                passenger_count=1,  # always compare per-passenger 1-seat fare
             )
     except PortalOtpRequiredError as exc:
         return _otp_required_response(exc)
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        code, reason = classify_watch_failure(str(exc))
         watch.last_checked_at = now
-        watch.last_error = str(exc)
+        watch.last_error = reason
         db.commit()
-        return {"watch_id": watch.id, "pnr": watch.pnr, "status": "error", "error": str(exc)}
+        return {
+            "watch_id": watch.id,
+            "pnr": watch.pnr,
+            "status": "error",
+            "failure_code": code,
+            "error": reason,
+        }
     return evaluate_watch_against_offers(db, watch, offers, now)
 
 
@@ -1282,7 +1420,7 @@ def recheck_saas_price_watch(watch_id: str, db: DbSession) -> dict | JSONRespons
                 cabin=watch.cabin_class,
                 corporate_code=watch.corporate_code,
                 flight_number=watch.flight_number,
-                passenger_count=watch.pax_count,
+                passenger_count=1,  # always compare per-passenger 1-seat fare
             )
     except PortalOtpRequiredError as exc:
         record_price_watch_failure(
@@ -1290,11 +1428,15 @@ def recheck_saas_price_watch(watch_id: str, db: DbSession) -> dict | JSONRespons
         )
         return _otp_required_response(exc)
     except CircuitOpenError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
+        code, _ = classify_watch_failure(str(exc))
+        raise HTTPException(
+            status_code=429,
+            detail=f"[{code}] {exc}",
+        ) from exc
     except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         code, reason = classify_watch_failure(str(exc))
         record_price_watch_failure(db, watch, failure_code=code, failure_reason=reason, now=now)
-        return {"watch": _serialize_price_watch(watch), "error": reason}
+        return {"watch": _serialize_price_watch(watch), "failure_code": code, "error": reason}
 
     res = evaluate_price_watch_against_offers(db, watch, offers, now=now, tenant=tenant)
     db.refresh(watch)

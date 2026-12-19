@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 
 from app.db import SessionLocal
-from app.monitor import run_scheduler_tick
+from app.monitor import run_scheduler_tick, run_session_keepalive_pass
 
 logger = logging.getLogger("desktop")
 
@@ -52,6 +52,8 @@ def run_scheduler_once() -> dict | None:
     try:
         with SessionLocal() as db:
             result = run_scheduler_tick(db, enforce_due=True, trigger="desktop_tick")
+            if not result.get("deferred_by_breaker"):
+                run_session_keepalive_pass(db)
         if result.get("checked") or result.get("deferred_by_breaker"):
             logger.info(
                 "Scheduler tick: checked=%s succeeded=%s failed=%s deferred=%s/%s",

@@ -24,7 +24,14 @@ export function OtpPromptModal({
 
   useEffect(() => {
     if (!challenge) return;
-    setRemainingSeconds(Math.max(120, Math.min(300, timeoutSeconds)));
+    let initial = Math.max(120, Math.min(300, timeoutSeconds));
+    if (challenge.expires_at) {
+      const diff = Math.round((new Date(challenge.expires_at).getTime() - Date.now()) / 1000);
+      if (!Number.isNaN(diff)) {
+        initial = Math.max(0, Math.min(300, diff));
+      }
+    }
+    setRemainingSeconds(initial);
     const timer = window.setInterval(() => {
       setRemainingSeconds((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);

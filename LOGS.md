@@ -903,3 +903,255 @@ Resolve why automated Playwright searches on `https://www.goindigo.in/` showed `
 - Chrome is launched with its normal security sandbox (`chromium_sandbox=True`); removes the "--no-sandbox" warning bar. Launch verified on the office laptop with a blank page.
 - The scheduler no longer runs checks while the secondary search account is not connected, so watches stop turning "Failing" with SEARCH_ACCOUNT_NOT_CONNECTED before setup is finished.
 - `pytest -q`: 29 passed.
+
+## Iteration 42 - Main account manual; auto-import downloaded reports
+
+### Last update
+
+`2026-12-18 IST` - Commit: `pending` - `feat: auto-import downloaded Transaction Reports; stop automating the main account`
+
+### Expected change and Functioning
+
+- Manual login on access.goindigo.in works in normal Chrome but is refused from the automated window, so the main booking account is no longer automated (`INDIGO_MAIN_ACCOUNT_AUTOMATION=false`): connecting it or "Sync PNRs" returns a clear 409 explaining the download route. No lockout risk from repeated automated logins.
+- New `app/report_inbox.py`: the desktop app scans Downloads (or `INDIGO_REPORT_INBOX_DIR`) every 30 s for new or re-downloaded CSVs whose header has RecordLocator (files up to 3 days old, 50 MB), imports them, and remembers what it saw in `.travelwatch/report_inbox.json`. No IndiGo traffic.
+- Price Watch page: "Sync PNRs" hidden; a line shows the watched folder and the last import (file, time, active PNRs, journeys) and reloads the cards when a new report lands. `GET /api/v1/connectors/indigo/report-inbox`.
+- Verified: the real November report through the auto-import path on a scratch DB (1,112 rows; 85 PNRs still active today, 91 journeys enrolled; second scan imports nothing). `pytest -q` 30 passed.
+- Open question: whether the secondary account's login on goindigo.in is refused the same way. If so, automated fare search needs an official route (IndiGo API/NDC access or a B2B aggregator API).
+
+
+## Iteration 43 — Restore IndiGo Playwright connector stealth flags, date picker wait, Akamai recovery, and response capture
+
+### Last update
+
+`2026-12-18 17:51 IST` · Commit: `pending` — `Fix IndiGo Playwright connector stealth flags, Akamai recovery, date picker wait, and search response capture`
+
+### Expected change and Functioning
+
+Restore reliable live Playwright IndiGo portal connection and flight-search execution in `app/connectors/indigo.py` after earlier refactor commits removed browser stealth flags, `.rdrMonth` date-picker visibility waits, `token/validate` session checks, and robust search JSON capture—causing `ERR_HTTP2_PROTOCOL_ERROR`, login `"Something went wrong"` blocks, premature date-picker failures, and `JSONDecodeError`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Restored `"--disable-blink-features=AutomationControlled"` and `"ignore_default_args": ["--enable-automation"]` alongside `"chromium_sandbox": True` in `_open_context()`.
+  - Restored `import random`, humanized `press_sequentially` typing (55–130 ms per character with `.fill()` fallback) in `_fill_field()`, and stepped mouse-move clicking with `.click()` fallback in `_click_control()`.
+  - Added `_clear_akamai_bot_cookies()` (clearing `_abck`, `bm_sz`, `bm_sv`, `bm_mi`, `ak_bmsc`) and `_goto_resilient()` in `_open_flight_search_page()` and `start_login()` to recover once from Akamai `ERR_HTTP2_PROTOCOL_ERROR` / stale poisoned profile cookies.
+  - Restored waiting for `.rdrMonth:visible, [data-date='...']:visible` in `_select_widget_date()` before scanning month headers/next-month navigation.
+  - Added `_has_non_anonymous_token()` (inspecting `token/validate` payload or `localStorage.bw_cntxt_val`) in `_ensure_search_account_signed_in()` and skipped unnecessary passenger selector clicks when `passenger_count == 1`.
+  - Replaced `page.expect_response(...)` in `_do_search()` with a `page.on("response", ...)` listener and polling loop that filters out `OPTIONS`, validates HTTP `200` and JSON content-type with `data.trips` (surfacing `403`/`429` blocks), and tracks `token/validate` readiness.
+  - Cleaned up unused `PlaywrightTimeoutError` import and ruff lint items (`FURB162`, `S110`, `TRY004`).
+- Verification:
+  - Live `IndigoConnector.search_flights` smoke run (`CCU -> DEL`, `Economy`) against `https://www.goindigo.in/` returned `242` live offers (run prior to final lint-only cleanup edits).
+  - Post-edit checks: `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`), `npm run build` (`tsc -b && vite build`) succeeded, and `.\.venv\Scripts\python.exe -m pytest -v` passed all `30` tests.
+  - Note: Interactive password + OTP login to `access.goindigo.in` (`search_pricing` / `IND137094`) was not auto-submitted to avoid triggering credential lockouts; retry connecting `search_pricing` in the Suppliers UI (or set `INDIGO_SEARCH_REQUIRES_LOGIN=false` in `.env` if public retail fare checks without login are desired).
+
+
+## Iteration 44 — Configure 1-check-per-minute background pacing and verify live IndiGo connector
+
+### Last update
+
+`2026-12-18 18:40 IST` · Commit: `pending` — `Set background price-watch pacing to 1 route-date batch per minute`
+
+### Expected change and Functioning
+
+Verify the restored IndiGo Playwright connector against live IndiGo (`www.goindigo.in`), confirm route+date batching collapses multiple bookings on the same flight/route/date into a single search, and configure background/desktop checking to run 1 deduplicated lookup per minute (`60–75s` spacing with jitter) during office hours (`09:00–20:00 IST`) to reduce ban/WAF risk.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\desktop\travelwatch_desktop.py`:
+  - Updated `BackgroundScheduler` tick interval from `300` seconds to `60` seconds and updated module docstring accordingly so scheduled background ticks check one due deduplicated route+date batch per minute.
+- `c:\Users\goenk\Desktop\Travelcrm\.env` (gitignored runtime config):
+  - Updated `INDIGO_BACKGROUND_MIN_GAP_SECONDS=60` and `INDIGO_BACKGROUND_MAX_GAP_SECONDS=75` so both scheduled ticks and manual "Run Price Check" jobs wait `60–75s` (+ `500–1500ms` jitter) between unique route+date searches.
+- Intentionally left unchanged:
+  - `app/monitor.py` batching logic (`buckets` keyed by `(tenant_id, supplier_code, origin, destination, depart_at.date(), cabin_class, corporate_code, 1)`), `app/connectors/indigo.py` `_SEARCH_INFLIGHT` deduplication, and `app/connectors/indigo_guard.py` circuit breaker (`5m -> 15m -> 30m` on `403`/`429`).
+- Verification:
+  - Live `IndigoConnector.search_flights` (`CCU -> DEL`, +12 days, `Economy`, `INDIGO_SEARCH_REQUIRES_LOGIN=False`) returned `242` live offers (`6E-2191 Saver B 8980.0 comparable`, etc.).
+  - Post-edit checks: `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`), `npm run build` (`tsc -b && vite build`) succeeded, and `.\.venv\Scripts\python.exe -m pytest -v` passed all `30` tests.
+
+
+## Iteration 45 — Activate main-account Transaction Report sync with manual OTP and clean desktop shutdown
+
+### Last update
+
+`2026-12-18 19:06 IST` · Commit: `pending` — `Enable main-account Transaction Report sync with manual OTP fallback and clean desktop Ctrl+C exit`
+
+### Expected change and Functioning
+
+Enable automated Transaction Report retrieval from the main IndiGo booking account (`INDIGO_MAIN_ACCOUNT_AUTOMATION=true`) with manual OTP dialog support when OTP is requested, while keeping all batched route+date fare checks isolated strictly on the secondary `search_pricing` account at `60–75s` intervals.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\.env` (gitignored runtime config):
+  - Set `INDIGO_MAIN_ACCOUNT_AUTOMATION=true` so `/api/v1/connectors/indigo/connect` (`main_pnr`), `/api/v1/connectors/indigo/sync-pnrs`, and the UI **Sync PNRs** button are enabled alongside manual `Downloads` auto-import.
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Updated `fetch_pnr_report()` to navigate via `_goto_resilient()` and click report controls via `_click_control()` for Akamai HTTP/2 error recovery and natural interaction pacing.
+- `c:\Users\goenk\Desktop\Travelcrm\desktop\travelwatch_desktop.py`:
+  - Caught `KeyboardInterrupt` around `uvicorn.Server(config).run()` so `Ctrl+C` exits cleanly without printing a traceback.
+- Verification:
+  - Post-edit checks: `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`), `npm run build` (`tsc -b && vite build`) succeeded, and `.\.venv\Scripts\python.exe -m pytest -v` passed all `30` tests.
+
+
+## Iteration 46 — Fix IndiGo Partner Login false-positive auth check before modal render
+
+### Last update
+
+`2026-12-18 19:20 IST` · Commit: `pending` — `Fix IndiGo Partner Login false-positive auth check caused by blurred Agent Bal skeleton`
+
+### Expected change and Functioning
+
+Prevent `IndigoConnector.start_login()` from falsely returning `"connected"` when `https://access.goindigo.in/?linkNav=partner-login_header` renders the unauthenticated blurred `"Agent Bal"` header skeleton before the Partner Login modal finishes mounting, and wait for credentials + enabled Login button before clicking.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Updated `_is_portal_authenticated()` to remove `"agent bal"` as a standalone positive login signal (since `"Agent Bal"` renders in the blurred unauthenticated background), require no visible userId/password/OTP inputs or `"partner login"` text, and check `"log out"` / `"logout"` / `"sign out"` or `_has_non_anonymous_token()`.
+  - Updated `IndigoConnector.start_login()` to poll up to ~10.8s (`18 × 600 ms`) for either visible `userId` + `password` inputs or a verified authenticated state, and wait until the `Login` button is enabled before clicking.
+- Local SQLite state reset (`travel_watch.db`):
+  - Reset false-positive `main_pnr` (`Ktccu336`) status from `connected` to `error` so the Suppliers UI cleanly prompts for reconnection.
+- Verification:
+  - Live read-only DOM probe of `https://access.goindigo.in/?linkNav=partner-login_header` confirmed `Agent Bal` appeared at `t=1.2s` while `userId`/`password`/`Partner Login` did not mount until `t=2.4s`, with `Login` initially `disabled=True`.
+  - Post-edit checks: `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`), and `.\.venv\Scripts\python.exe -m pytest -v` passed all `30` tests.
+
+
+## Iteration 47 — Detect completed IndiGo Access post-OTP login cleanly
+
+### Last update
+
+`2026-12-18 19:25 IST` · Commit: `pending` — `Fix post-OTP portal authentication check on access.goindigo.in`
+
+### Expected change and Functioning
+
+Recognize a signed-in `https://access.goindigo.in/?linkNav=partner-login_header` session immediately after OTP submission completes, without triggering a false positive during the initial 3–4s login-modal mount window.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Added `allow_agent_bal: bool = True` parameter to `_is_portal_authenticated()` and rejected OTP prompt states (`enter otp`, `one time password`, `resend otp`, visible `input[autocomplete='one-time-code']` / `input[maxlength='1']`).
+  - Kept `allow_agent_bal=False` only during the first ~4.2s of `start_login()`'s initial modal-mount wait (`step >= 7`), while enabling `allow_agent_bal=True` once settled and throughout `verify_login_with_otp()` (since signed-in IndiGo Access shows `Agent Bal` in the header while `Logout` stays nested in the user menu and `bw_cntxt_val` is absent).
+  - Waited until the OTP verify button becomes enabled (`verify_btn.is_enabled()`) before clicking in `verify_login_with_otp()`.
+- Verification:
+  - Post-edit checks: `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`), and `.\.venv\Scripts\python.exe -m pytest -v` passed all `30` tests.
+
+
+## Iteration 48 — Recognize IndiGo Access signed-in navbar markers and clean access.goindigo.in/ fallback
+
+### Last update
+
+`2026-12-18 19:50 IST` · Commit: `pending` — `Detect signed-in IndiGo Access navbar markers and fall back cleanly to access.goindigo.in/`
+
+### Expected change and Functioning
+
+Fix post-OTP and already-signed-in detection on `https://access.goindigo.in/?linkNav=partner-login_header` when IndiGo signs the agent in without displaying `"Log out"` text or `bw_cntxt_val`, and reload cleanly onto `https://access.goindigo.in/` if `?linkNav=partner-login_header` stays stale after OTP verification.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Added `_PORTAL_AUTH_TEXT_MARKERS` (`log out`, `logout`, `sign out`, `fund upload`, `view gst invoice`, `my profile`) to `_is_portal_authenticated()` based on observed signed-in IndiGo Access DOM output (`Agent Bal ₹6,94,455.25 ... Fund Upload View GST Invoice ... My profile`).
+  - Extended `verify_login_with_otp()` wait loop (`25 × 800 ms`, actor timeout `60s`) and added a clean `_goto_resilient(page, "https://access.goindigo.in/")` navigation check at attempt 14 if the browser stayed on `?linkNav=partner-login_header`.
+- Verification:
+  - Post-edit checks: `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`), and `.\.venv\Scripts\python.exe -m pytest -v` passed all `30` tests.
+
+
+## Iteration 49 — Route fare searches through signed-in access.goindigo.in portal and fix partner JSON/button handling
+
+### Last update
+
+`2026-12-18 22:52 IST` · Commit: `pending` — `Use https://access.goindigo.in/ for fare searches and handle Partner button aria-disabled and camelCase fareClass JSON`
+
+### Expected change and Functioning
+
+Run all IndiGo fare searches on the signed-in Partner portal (`https://access.goindigo.in/`) instead of retail `https://www.goindigo.in/`, handle IndiGo Access's stale `aria-disabled="true"` attribute on enabled Search buttons, recover cleanly if a Partner Login overlay blocks clicks, and parse camelCase `fareClass` / `promoCode` / `paxFares` fields from `api-6epartner-prod.goindigo.in/flightsearch/v1/search`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\db.py`, `.env`, `.env.example`:
+  - Changed `indigo_search_url` / `INDIGO_SEARCH_URL` from `https://www.goindigo.in/` to `https://access.goindigo.in/`.
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Updated `_open_flight_search_page()` explore-destination fallback to return to `settings.indigo_search_url or INDIGO_HOME_URL`.
+  - Updated `_select_widget_airport()` to detect if a Partner Login overlay (`partner login` / `userId` / `password`) intercepted the click and raise `PortalSessionExpiredError` cleanly instead of timing out, or dismiss promo overlays and retry.
+  - Updated `_do_search()` settle loop to proceed as soon as `token/validate` arrives or `_is_portal_authenticated(page, allow_agent_bal=False)` sees signed-in Access headers (since `access.goindigo.in` does not always fire `token/validate` on load).
+  - Updated `_do_search()` Search button check/click to inspect DOM `el.disabled` and `skyplus-button--disabled` class (instead of Playwright `is_enabled()` / `aria-disabled`, since `access.goindigo.in` leaves `aria-disabled="true"` on enabled buttons) and click with `force=True`.
+  - Updated `_parse_flight_search_json()` to read camelCase `fareClass` (`fare.get("FareClass") or fare.get("fareClass")`), `promoCode`, and `paxFares[0]` discount codes so `access.goindigo.in` Economy/Business offers normalize as `comparable` instead of `incomplete`.
+- Verification:
+  - Live `IndigoConnector.search_flights` against `https://access.goindigo.in/` (`CCU -> DEL`, `Economy`, using signed-in `.playwright_profiles/search_pricing`) returned `287` total offers and `241` `comparable` Economy offers (`6E-713/6E-5336 Flexi Plus R ₹9,485.0 comparable`, etc.).
+  - Post-edit checks: `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`), `npm run build` (`tsc -b && vite build`) succeeded, and `.\.venv\Scripts\python.exe -m pytest -v` passed all `30` tests.
+
+
+## Iteration 50 — Fix single-PNR recheck 1-seat comparison bug and wrap Playwright errors
+
+### Last update
+
+`2026-12-18 22:59 IST` · Commit: `pending` — `Use 1-passenger per-pax fare lookup in single-PNR rechecks and convert Playwright errors to RuntimeError`
+
+### Expected change and Functioning
+
+Fix the ASGI `500 Internal Server Error` / `waiting for get_by_role("combobox", name="Pax Selection")` crash when manually clicking **Check Now** / **Re-check** on multi-passenger PNRs (`pax_count > 1`). Single-PNR rechecks must search `passenger_count=1` (matching batch monitoring and per-passenger fare comparisons) rather than triggering multi-passenger UI selection on `access.goindigo.in`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\main.py`:
+  - Updated `check_single_pnr()` and `recheck_saas_price_watch()` to pass `passenger_count=1` instead of `watch.pax_count` when calling `fetch_live_offers_for_bucket()`, aligning with `run_monitoring_cycle()` / `run_scheduler_tick()` and `evaluate_price_watch_against_offers()` (which compares per-passenger fares and multiplies net savings by `pax_count`).
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Wrapped `playwright.sync_api.Error` (including `TimeoutError`) inside `_do_search()` into `RuntimeError("IndiGo flight search failed: ...")` so FastAPI endpoints return structured watch errors instead of uncaught ASGI 500 tracebacks.
+- Verification:
+  - Post-edit checks: `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`), and `.\.venv\Scripts\python.exe -m pytest -v` passed all `30` tests.
+
+
+## Iteration 51 — Implement ChatDMC-style fetchInPage search adapter, single-flight OTP lock, Akamai settle, keepalive, sticky proxy, and structured error codes (Phases 0–5)
+
+### Last update
+
+`2026-12-19 00:43 IST` · Commit: `pending` — `Implement fetchInPage IndiGoSearchAdapter, tenant-isolated profiles, single-flight auth lock, keepalive, sticky proxy, and structured failure codes`
+
+### Expected change and Functioning
+
+Replace fragile UI dropdown/date-picker clicking on repeat price checks with an in-page `fetch()` engine (`fetchInPage`), isolate Playwright sessions per `tenant_id` with single-flight auth/OTP locking, settle cold Akamai sessions (~12–15s), keep authenticated sessions alive between runs, support per-connection sticky residential/ISP proxies, and surface structured failure codes (`AKAMAI_BLOCKED`, `RATE_LIMITED`, `OTP_REQUIRED`, etc.).
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo_guard.py`:
+  - Added `INDIGO_PARTNER_API_ORIGINS` (`https://api-6epartner-prod.goindigo.in`), `is_whitelisted_indigo_search_url()`, sanitized search template storage/persistence (`record_search_template`, `get_search_template`, `list_search_templates`, `set_diagnostic_capture`), and per-`(tenant_id, account_role)` single-flight lock (`acquire_auth_lock`, Redis + local thread fallback).
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Added stealth in-page `window.fetch` / `XMLHttpRequest` capture script (`_CAPTURE_INIT_SCRIPT`, no CDP debugger) and `_capture_search_template_from_page()` storing sanitized JSON request shapes on disk and runtime auth headers in memory.
+  - Added `IndiGoSearchAdapter` (`AccessPartnerSearchAdapter`, `RetailSkyPlusSearchAdapter`, `_mutate_search_payload_node`) executing searches directly via `page.evaluate(async () => fetch(...))` with automatic template bootstrap + 401/403/429 handling, while keeping `indigo_ndc.py` Priority #1.
+  - Scoped Playwright profiles per `(tenant_id, role)` (`_resolve_profile_dir`, `actor_context`), added sticky proxy configuration (`parse_proxy_config`), added cold-session Akamai settle (`_ensure_cold_akamai_settle`), and added `IndigoConnector.session_keepalive()`.
+- `c:\Users\goenk\Desktop\Travelcrm\app\db.py`:
+  - Added `tenant_id`, `encrypted_proxy_url`, `otp_challenge_id`, `otp_challenge_expires_at`, `last_keepalive_at` columns to `VendorConnection` (with SQLite additive migration support) plus `indigo_cold_settle_seconds=13` and `indigo_keepalive_interval_seconds=420` settings.
+- `c:\Users\goenk\Desktop\Travelcrm\app\monitor.py` & `c:\Users\goenk\Desktop\Travelcrm\app\desktop.py`:
+  - Updated `auto_relogin_portal_connection()` to run under `acquire_auth_lock()`, reuse active unexpired `otp_challenge_id`s, and check pre-lock session rotation cleanly.
+  - Added `run_session_keepalive_pass()` and hooked it into `app/desktop.py`'s `run_scheduler_once()`.
+  - Extended `classify_watch_failure()` with `AKAMAI_BLOCKED` and `RATE_LIMITED`.
+- `c:\Users\goenk\Desktop\Travelcrm\app\main.py`:
+  - Added `GET /api/v1/connectors/indigo/search-template`, `POST /api/v1/connectors/indigo/capture-search-template`, `POST /api/v1/connectors/indigo/keepalive`, optional `proxy_url` storage + masked `proxy_masked` output, active `challenge_id` / `expires_at` OTP challenge fields, and structured failure codes on `recheck` and `check_single_pnr`.
+- `c:\Users\goenk\Desktop\Travelcrm\src\lib\api.ts`, `src\components\OtpPromptModal.tsx`, `src\pages\ConnectorsPage.tsx`:
+  - Added UI controls for `Capture 1 Search`, sanitized `fetchInPage` template preview, `Session Keepalive`, sticky proxy URL input (`proxy_url`), dynamic guard quota badge, and challenge-expiry-aware OTP countdown.
+- `c:\Users\goenk\Desktop\Travelcrm\tests\test_app.py`:
+  - Added `test_chatdmc_fetch_in_page_capture_auth_lock_proxy_keepalive_and_error_codes` covering template sanitization, mocked `fetchInPage` 200/401/403 behavior, proxy parsing, keepalive endpoint, structured error codes, and single-flight OTP challenge reuse.
+- Verification:
+  - Post-edit checks: `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`), `npm run build` (`tsc -b && vite build`) succeeded, and `.\.venv\Scripts\python.exe -m pytest -v` passed all `31` tests.
+
+## Iteration 52 — Fix false background HTTP 403 cooldown loop (missing User_key header), stale event drain, SPA redirect race, and connection status overwrite
+
+### Last update
+
+`2026-12-19 13:02 IST` · Commit: `pending-manual-commit` — `Fix missing redacted User_key header 403 cooldown loop and preserve connection status`
+
+### Expected change and Functioning
+
+- Prevent `fetchInPage` from firing `https://api-6epartner-prod.goindigo.in/flightsearch/v1/search` without required gateway headers (`User_key`) when process-local `_LIVE_RUNTIME_HEADERS` is empty after a server restart.
+- Stop `_drain_captured_events()` from re-tripping the circuit breaker on stale browser event history, recover cleanly when `page.goto` hits an SPA redirect (`interrupted by another navigation`), and prevent `CircuitOpenError` from overwriting healthy `VendorConnection.status` to `"error"`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\app\connectors\indigo.py`:
+  - Updated `IndiGoSearchAdapter.build_request()` to track headers saved as `"<redacted>"` (`User_key`, etc.) and return `None` if any required redacted header remains unresolved, forcing one clean UI search to repopulate live runtime headers before `fetchInPage` runs.
+  - Updated `_drain_captured_events()` to return captured events as diagnostics without re-tripping `circuit_breaker`, and updated `_goto_resilient()` to settle cleanly on `"interrupted by another navigation"`.
+- `c:\Users\goenk\Desktop\Travelcrm\app\main.py`:
+  - Handled `CircuitOpenError` before `RuntimeError` in `connect_indigo()`, `retrigger_indigo_otp()`, and `_verify_and_activate_connection()` so active cooldowns return HTTP `429` without corrupting `VendorConnection.status` to `"error"`.
+- `c:\Users\goenk\Desktop\Travelcrm\tests\test_app.py`:
+  - Added `test_redacted_user_key_guard_spa_redirect_and_cooldown_status_preservation` verifying the missing-`User_key` guard, `_goto_resilient` SPA redirect recovery, and HTTP `429` + preserved connection status during `CircuitOpenError`.
+- `travel_watch.db`:
+  - Cleared the stale false cooldown error on `search_pricing` (`status = 'connected'`, `last_error = NULL`) where `encrypted_session_data` was already present.
+- Verification:
+  - `.\.venv\Scripts\ruff.exe check app api tests alembic scripts desktop` passed (`All checks passed!`).
+  - `npm run build` (`tsc -b && vite build`) succeeded cleanly (`built in 3.27s`).
+  - `.\.venv\Scripts\python.exe -m pytest -v` passed all `32` tests (`32 passed, 1 warning in 14.92s`).

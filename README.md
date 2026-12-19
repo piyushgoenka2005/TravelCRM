@@ -58,8 +58,10 @@ This installs packages, builds the dashboard, creates `.env` with a new encrypti
 - **Start-up**: starts the app quietly when you sign in to Windows.
 - **Desktop - "Travel Price Watch"**: opens the dashboard (starts the app if needed).
 
-Then: Suppliers page -> connect the main account (PNR import) and the secondary corporate
-account (fare search); Price Watch page -> **Import Transaction Report**.
+Then: Suppliers page -> connect the secondary corporate account (fare search). Bookings come
+from the Transaction Report you download in normal Chrome (Agent Portal -> My Report): the app
+imports new reports from your Downloads folder automatically (`INDIGO_REPORT_INBOX_DIR` to
+change it). The main booking account is never automated.
 
 - Logs: `logs\desktop.log`. Remove shortcuts: `desktop\uninstall-shortcuts.ps1`.
 - After pulling code changes: `npm run build`, then restart the app (sign out/in, or end

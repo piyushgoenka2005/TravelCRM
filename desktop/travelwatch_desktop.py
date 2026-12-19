@@ -2,7 +2,7 @@
 
 Starts one local process that:
   * serves the dashboard and API at http://127.0.0.1:<port> (this computer only),
-  * runs the background Price Watch scheduler (one check every 3-5 min, office hours),
+  * runs the background Price Watch scheduler (one check every ~1 min, office hours),
   * opens the dashboard in the default browser.
 
 All IndiGo traffic therefore leaves from this laptop, using its normal internet connection.
@@ -99,14 +99,19 @@ def main() -> int:
     from app.db import init_db
     from app.desktop import BackgroundScheduler, mount_dashboard
     from app.main import app
+    from app.report_inbox import ReportInboxWatcher
 
     init_db()
     mount_dashboard(app, PROJECT_ROOT / "dist")
 
     scheduler = None
     if not args.no_scheduler:
-        scheduler = BackgroundScheduler(interval_seconds=300)
+        scheduler = BackgroundScheduler(interval_seconds=60)
         scheduler.start()
+
+    # Picks up Transaction Reports downloaded in normal Chrome (no IndiGo traffic).
+    inbox = ReportInboxWatcher(interval_seconds=30)
+    inbox.start()
 
     if not args.no_browser:
         threading.Thread(target=_open_when_ready, args=(url, args.port), daemon=True).start()
@@ -115,9 +120,12 @@ def main() -> int:
     config = uvicorn.Config(app, host=HOST, port=args.port, log_config=None, access_log=False)
     try:
         uvicorn.Server(config).run()
+    except KeyboardInterrupt:
+        pass
     finally:
         if scheduler is not None:
             scheduler.stop()
+        inbox.stop()
         log.info("Travel Price Watch stopped.")
     return 0
 

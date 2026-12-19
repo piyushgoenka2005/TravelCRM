@@ -3,6 +3,7 @@ import logging
 import random
 import threading
 import time as py_time
+import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -17,10 +18,12 @@ from app.connectors.indigo import (
     IndigoConnector,
     PortalSessionExpiredError,
     TransactionReportSummary,
+    actor_context,
 )
 from app.connectors.indigo_guard import (
     CircuitOpenError,
     RequestPriority,
+    acquire_auth_lock,
     get_supplier_guard,
     indigo_guard,
     normalize_supplier_code,
@@ -58,12 +61,21 @@ class PortalOtpRequiredError(RuntimeError):
     """Raised when an Agent Portal login triggered an OTP that requires manual entry."""
 
     def __init__(
-        self, *, account_role: str, otp_email_id: str, login_id: str, message: str
+        self,
+        *,
+        account_role: str,
+        otp_email_id: str,
+        login_id: str,
+        message: str,
+        challenge_id: str | None = None,
+        expires_at: datetime | None = None,
     ) -> None:
         super().__init__(message)
         self.account_role = account_role
         self.otp_email_id = otp_email_id
         self.login_id = login_id
+        self.challenge_id = challenge_id
+        self.expires_at = expires_at
 
 
 CLOSED_WATCH_STATUSES = ("cancelled", "changed", "flown")
@@ -433,62 +445,128 @@ def wait_and_capture_otp(
     return None
 
 
+def _proxy_for_conn(conn: VendorConnection) -> str | None:
+    if not conn.encrypted_proxy_url:
+        return None
+    try:
+        return decrypt_secret(conn.encrypted_proxy_url)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def auto_relogin_portal_connection(db: Session, conn: VendorConnection) -> str:
-    """Re-authenticate an expired IndiGo portal session via Gmail IMAP OTP or request manual OTP."""
+    """Re-authenticate an expired IndiGo portal session under a single-flight lock."""
     connector = CONNECTORS["indigo"]
     assert isinstance(connector, IndigoConnector)
     password = decrypt_secret(conn.encrypted_password)
-    started_at = utc_now()
+    proxy_url = _proxy_for_conn(conn)
+    pre_lock_session = conn.encrypted_session_data
+    pre_lock_verified_at = conn.last_verified_at
 
-    login_status, session_json, err_msg = connector.start_login(
-        account_role=conn.account_role,
-        login_id=conn.login_id,
-        password=password,
-    )
-    if login_status == "connected" and session_json:
-        conn.encrypted_session_data = encrypt_secret(session_json)
+    with acquire_auth_lock(conn.tenant_id, conn.account_role):
+        db.refresh(conn)
+        now = utc_now()
+        if (
+            conn.status == "connected"
+            and conn.encrypted_session_data
+            and (
+                conn.encrypted_session_data != pre_lock_session
+                or (
+                    conn.last_verified_at is not None
+                    and conn.last_verified_at != pre_lock_verified_at
+                )
+            )
+        ):
+            return decrypt_secret(conn.encrypted_session_data)
+
+        if (
+            conn.status == "awaiting_otp"
+            and conn.otp_challenge_id
+            and conn.otp_challenge_expires_at is not None
+        ):
+            exp = conn.otp_challenge_expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            if exp > now:
+                msg = (
+                    f"IndiGo session expired. OTP already sent to {conn.otp_email_id} "
+                    "— enter OTP to continue."
+                )
+                raise PortalOtpRequiredError(
+                    account_role=conn.account_role,
+                    otp_email_id=conn.otp_email_id,
+                    login_id=conn.login_id,
+                    message=msg,
+                    challenge_id=conn.otp_challenge_id,
+                    expires_at=exp,
+                )
+
+        started_at = utc_now()
+        with actor_context(tenant_id=conn.tenant_id, proxy_url=proxy_url):
+            login_status, session_json, err_msg = connector.start_login(
+                account_role=conn.account_role,
+                login_id=conn.login_id,
+                password=password,
+            )
+            if login_status == "connected" and session_json:
+                conn.encrypted_session_data = encrypt_secret(session_json)
+                conn.status = "connected"
+                conn.otp_challenge_id = None
+                conn.otp_challenge_expires_at = None
+                conn.last_error = None
+                conn.last_verified_at = utc_now()
+                db.commit()
+                return session_json
+
+            if login_status == "error":
+                msg = err_msg or "IndiGo automatic login failed."
+                conn.status = "error"
+                conn.otp_challenge_id = None
+                conn.otp_challenge_expires_at = None
+                conn.last_error = msg
+                db.commit()
+                raise RuntimeError(msg)
+
+            otp_code = indigo_guard.otp_provider.auto_capture_otp(
+                account_role=conn.account_role,
+                login_id=conn.login_id,
+                email_id=conn.otp_email_id,
+            ) or wait_and_capture_otp(db, conn, started_at=started_at, max_wait_seconds=75)
+            if not otp_code:
+                challenge_id = uuid.uuid4().hex[:16]
+                expires_at = utc_now() + timedelta(seconds=180)
+                conn.status = "awaiting_otp"
+                conn.otp_challenge_id = challenge_id
+                conn.otp_challenge_expires_at = expires_at
+                msg = (
+                    f"IndiGo session expired. OTP sent to {conn.otp_email_id} "
+                    "— enter OTP to continue."
+                )
+                conn.last_error = msg
+                db.commit()
+                raise PortalOtpRequiredError(
+                    account_role=conn.account_role,
+                    otp_email_id=conn.otp_email_id,
+                    login_id=conn.login_id,
+                    message=msg,
+                    challenge_id=challenge_id,
+                    expires_at=expires_at,
+                )
+
+            fresh_session = connector.verify_login_with_otp(
+                login_id=conn.login_id,
+                password=password,
+                otp_code=otp_code,
+                account_role=conn.account_role,
+            )
+        conn.encrypted_session_data = encrypt_secret(fresh_session)
         conn.status = "connected"
+        conn.otp_challenge_id = None
+        conn.otp_challenge_expires_at = None
         conn.last_error = None
         conn.last_verified_at = utc_now()
         db.commit()
-        return session_json
-
-    if login_status == "error":
-        msg = err_msg or "IndiGo automatic login failed."
-        conn.status = "error"
-        conn.last_error = msg
-        db.commit()
-        raise RuntimeError(msg)
-
-    otp_code = indigo_guard.otp_provider.auto_capture_otp(
-        account_role=conn.account_role,
-        login_id=conn.login_id,
-        email_id=conn.otp_email_id,
-    ) or wait_and_capture_otp(db, conn, started_at=started_at, max_wait_seconds=75)
-    if not otp_code:
-        conn.status = "awaiting_otp"
-        msg = f"IndiGo session expired. OTP sent to {conn.otp_email_id} — enter OTP to continue."
-        conn.last_error = msg
-        db.commit()
-        raise PortalOtpRequiredError(
-            account_role=conn.account_role,
-            otp_email_id=conn.otp_email_id,
-            login_id=conn.login_id,
-            message=msg,
-        )
-
-    fresh_session = connector.verify_login_with_otp(
-        login_id=conn.login_id,
-        password=password,
-        otp_code=otp_code,
-        account_role=conn.account_role,
-    )
-    conn.encrypted_session_data = encrypt_secret(fresh_session)
-    conn.status = "connected"
-    conn.last_error = None
-    conn.last_verified_at = utc_now()
-    db.commit()
-    return fresh_session
+        return fresh_session
 
 
 def retire_closed_pnr_watches(
@@ -566,19 +644,66 @@ def apply_transaction_report(db: Session, summary: TransactionReportSummary) -> 
 def sync_portal_report_for_conn(db: Session, main_conn: VendorConnection) -> dict:
     """Fetch the main account's Transaction Report (with auto-relogin) and apply it."""
     connector = CONNECTORS["indigo"]
+    proxy_url = _proxy_for_conn(main_conn)
     session_data = (
         decrypt_secret(main_conn.encrypted_session_data)
         if main_conn.encrypted_session_data
         else None
     )
-    try:
-        if main_conn.status != "connected":
+    with actor_context(tenant_id=main_conn.tenant_id, proxy_url=proxy_url):
+        try:
+            if main_conn.status != "connected":
+                session_data = auto_relogin_portal_connection(db, main_conn)
+            summary = connector.fetch_pnr_report(session_data=session_data)
+        except PortalSessionExpiredError:
             session_data = auto_relogin_portal_connection(db, main_conn)
-        summary = connector.fetch_pnr_report(session_data=session_data)
-    except PortalSessionExpiredError:
-        session_data = auto_relogin_portal_connection(db, main_conn)
-        summary = connector.fetch_pnr_report(session_data=session_data)
+            summary = connector.fetch_pnr_report(session_data=session_data)
     return apply_transaction_report(db, summary)
+
+
+def run_session_keepalive_pass(db: Session, *, force: bool = False) -> list[dict]:
+    """Ping idle connected IndiGo portal sessions to prevent silent 15-30 min expiry."""
+    if indigo_guard.circuit_breaker.is_open():
+        return []
+    connector = CONNECTORS["indigo"]
+    assert isinstance(connector, IndigoConnector)
+    now = utc_now()
+    interval = max(120, int(settings.indigo_keepalive_interval_seconds))
+    conns = db.scalars(
+        select(VendorConnection).where(
+            VendorConnection.vendor_code == "indigo",
+            VendorConnection.status == "connected",
+        )
+    ).all()
+    outcomes: list[dict] = []
+    for conn in conns:
+        last_ping = conn.last_keepalive_at or conn.last_verified_at
+        if not force and last_ping is not None:
+            ref = last_ping if last_ping.tzinfo is not None else last_ping.replace(tzinfo=UTC)
+            if (now - ref).total_seconds() < interval:
+                continue
+        try:
+            alive, fresh_session = connector.session_keepalive(
+                account_role=conn.account_role,
+                tenant_id=conn.tenant_id,
+                proxy_url=_proxy_for_conn(conn),
+            )
+            conn.last_keepalive_at = now
+            if alive:
+                if fresh_session:
+                    conn.encrypted_session_data = encrypt_secret(fresh_session)
+                outcomes.append({"role": conn.account_role, "status": "alive"})
+            else:
+                conn.status = "awaiting_otp"
+                conn.last_error = "IndiGo portal session expired during keepalive; re-verify OTP."
+                outcomes.append({"role": conn.account_role, "status": "expired"})
+        except CircuitOpenError as exc:
+            outcomes.append({"role": conn.account_role, "status": "cooldown", "detail": str(exc)})
+            break
+        except (RuntimeError, ValueError) as exc:
+            outcomes.append({"role": conn.account_role, "status": "error", "detail": str(exc)})
+    db.commit()
+    return outcomes
 
 
 def sync_portal_pnrs_for_conn(db: Session, main_conn: VendorConnection) -> tuple[int, int]:
@@ -766,15 +891,16 @@ def fetch_live_offers_for_bucket(
         else None
     )
     connector = CONNECTORS["indigo"]
-    try:
-        offers = connector.search_flights(
-            **search_kwargs, session_data=session_data, account_role="search_pricing"
-        )
-    except PortalSessionExpiredError:
-        session_data = auto_relogin_portal_connection(db, search_conn)
-        offers = connector.search_flights(
-            **search_kwargs, session_data=session_data, account_role="search_pricing"
-        )
+    with actor_context(tenant_id=search_conn.tenant_id, proxy_url=_proxy_for_conn(search_conn)):
+        try:
+            offers = connector.search_flights(
+                **search_kwargs, session_data=session_data, account_role="search_pricing"
+            )
+        except PortalSessionExpiredError:
+            session_data = auto_relogin_portal_connection(db, search_conn)
+            offers = connector.search_flights(
+                **search_kwargs, session_data=session_data, account_role="search_pricing"
+            )
 
     if corporate_code and not any(offer.is_corporate for offer in offers):
         raise RuntimeError(
@@ -1286,6 +1412,32 @@ def classify_watch_failure(reason: str) -> tuple[str, str]:
         return ("SEARCH_ACCOUNT_NOT_CONNECTED", reason)
     if "no corporate fares" in low:
         return ("CORPORATE_FARE_UNAVAILABLE", reason)
+    if any(
+        tok in low
+        for tok in (
+            "429",
+            "too many requests",
+            "rate limit",
+            "rate-limit",
+            "rate_limited",
+            "cooldown active",
+        )
+    ):
+        return ("RATE_LIMITED", reason)
+    if any(
+        tok in low
+        for tok in (
+            "403",
+            "access denied",
+            "access forbidden",
+            "your access has been restricted",
+            "akamai",
+            "err_http2_protocol_error",
+            "captcha",
+            "verify you are human",
+        )
+    ):
+        return ("AKAMAI_BLOCKED", reason)
     if "otp" in low or "verification" in low or "2fa" in low:
         return ("OTP_REQUIRED", reason)
     if "credential" in low or "password" in low or "login" in low or "unauthorized" in low:

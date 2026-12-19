@@ -17,10 +17,16 @@ export interface NdcConnectionPublic {
 export interface ConnectorPublic {
   id: string;
   vendor_code: string;
+  tenant_id?: string;
   account_role: "main_pnr" | "search_pricing";
   login_id: string;
   otp_email_id: string;
   imap_auto_otp: boolean;
+  has_proxy?: boolean;
+  proxy_masked?: string | null;
+  otp_challenge_id?: string | null;
+  otp_challenge_expires_at?: string | null;
+  last_keepalive_at?: string | null;
   status: string;
   last_error: string | null;
   last_verified_at: string | null;
@@ -144,6 +150,8 @@ export interface OtpChallenge {
   otp_email_id: string;
   login_id: string;
   message: string;
+  challenge_id?: string | null;
+  expires_at?: string | null;
 }
 
 export class OtpRequiredError extends Error {
@@ -175,12 +183,16 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
         account_role?: "main_pnr" | "search_pricing";
         otp_email_id?: string;
         login_id?: string;
+        challenge_id?: string;
+        expires_at?: string;
       };
       if (parsed.otp_required && parsed.account_role && parsed.otp_email_id) {
         throw new OtpRequiredError({
           account_role: parsed.account_role,
           otp_email_id: parsed.otp_email_id,
           login_id: parsed.login_id ?? "IndiGo",
+          challenge_id: parsed.challenge_id ?? null,
+          expires_at: parsed.expires_at ?? null,
           message:
             typeof parsed.detail === "string" && parsed.detail
               ? parsed.detail
@@ -245,6 +257,7 @@ export async function connectIndigo(payload: {
   password: string;
   otp_email_id: string;
   imap_app_password?: string;
+  proxy_url?: string;
 }): Promise<ConnectorPublic> {
   const res = await fetch(`${API_BASE}/connectors/indigo/connect`, {
     method: "POST",
@@ -292,6 +305,19 @@ export interface PnrReportSyncResult {
   legs_to_watch?: number;
   date_range_applied?: boolean | null;
   warnings?: string[];
+}
+
+export interface ReportInboxStatus {
+  enabled: boolean;
+  folder: string;
+  main_account_automation: boolean;
+  last_import: (PnrReportSyncResult & { file: string; imported_at: string; error?: string }) | null;
+}
+
+export async function getReportInboxStatus(): Promise<ReportInboxStatus> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/report-inbox`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Report inbox status failed"));
+  return res.json();
 }
 
 export async function syncMainAccountPnrs(): Promise<PnrReportSyncResult> {
@@ -462,6 +488,8 @@ export interface IndiGoGuardSnapshot {
     remaining_cooldown_ms: number;
     last_reason: string | null;
   };
+  diagnostic_capture_enabled?: boolean;
+  captured_search_hosts?: string[];
   recent_captured_count: number;
   recent_events: Array<{
     url: string;
@@ -470,6 +498,49 @@ export interface IndiGoGuardSnapshot {
     transport: string;
     captured_at: string;
   }>;
+}
+
+export interface SearchTemplateSummary {
+  host: string;
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  auth_sources: string[];
+  body: unknown;
+  response_status?: number | null;
+  captured_at?: string | null;
+}
+
+export async function getIndiGoSearchTemplates(): Promise<{
+  diagnostic_capture_enabled: boolean;
+  templates: Record<string, SearchTemplateSummary>;
+}> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/search-template`);
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to load search templates"));
+  return res.json();
+}
+
+export async function toggleIndiGoDiagnosticCapture(enabled: boolean): Promise<{
+  diagnostic_capture_enabled: boolean;
+  templates: Record<string, SearchTemplateSummary>;
+  guard: IndiGoGuardSnapshot;
+}> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/capture-search-template`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Failed to toggle diagnostic capture"));
+  return res.json();
+}
+
+export async function runIndiGoKeepalive(): Promise<{
+  outcomes: Array<{ role: string; status: string; detail?: string }>;
+  guard: IndiGoGuardSnapshot;
+}> {
+  const res = await fetch(`${API_BASE}/connectors/indigo/keepalive`, { method: "POST" });
+  if (!res.ok) throw new Error(await readErrorMessage(res, "Session keepalive failed"));
+  return res.json();
 }
 
 export async function getIndiGoGuardStatus(): Promise<IndiGoGuardSnapshot> {

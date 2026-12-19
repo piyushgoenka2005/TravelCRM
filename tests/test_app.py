@@ -74,6 +74,8 @@ def isolated_test_env(
     monkeypatch.setattr(settings, "indigo_background_min_gap_seconds", 0)
     monkeypatch.setattr(settings, "indigo_background_max_gap_seconds", 0)
     monkeypatch.setattr(settings, "indigo_capture_search_samples", False)
+    # Older tests drive the main account through the fixture connector.
+    monkeypatch.setattr(settings, "indigo_main_account_automation", True)
     # Older tests assert raw fare differences; rebook cost is covered by dedicated tests.
     monkeypatch.setattr(settings, "indigo_estimated_rebook_cost_per_pax", 0.0)
     limiter = get_supplier_guard("indigo_6e").rate_limiter
@@ -1649,3 +1651,404 @@ def test_pilot_events_review_and_report(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert info["classes"]["F"] == 1
     assert info["special_codes"]["CKDIA"] == 1
     assert info["connecting_journeys"] == 1
+
+
+def test_downloaded_report_is_auto_imported_and_main_account_not_automated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import os
+
+    from app.report_inbox import import_new_reports
+
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    state = tmp_path / "state.json"
+    travel = date.today() + timedelta(days=20)
+    booked = datetime.now() - timedelta(days=2)
+    (downloads / "notes.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    report = downloads / "TransactionReport.csv"
+    report.write_text(
+        _REPORT_HEADER
+        + _report_row("INBOX1", booked, total=6000, base=5200, legs=[("DEL-BOM", " 204", travel)]),
+        encoding="utf-8",
+    )
+    first = import_new_reports(downloads, state)
+    assert [r["file"] for r in first] == ["TransactionReport.csv"]
+    assert first[0]["active_pnrs"] == 1
+    assert import_new_reports(downloads, state) == []  # same file is not imported twice
+
+    stat = report.stat()
+    os.utime(report, (stat.st_atime, stat.st_mtime + 60))  # re-downloaded / overwritten
+    assert len(import_new_reports(downloads, state)) == 1
+
+    monkeypatch.setattr(settings, "indigo_main_account_automation", False)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/connectors/indigo/connect",
+            json={
+                "account_role": "main_pnr",
+                "login_id": "agent",
+                "password": "secret-password",
+                "otp_email_id": "a@example.com",
+            },
+        )
+        assert resp.status_code == 409
+        assert "Transaction Report" in resp.json()["detail"]
+        assert client.post("/api/v1/connectors/indigo/sync-pnrs").status_code == 409
+        watches = client.get("/api/v1/price-watches").json()["items"]
+        assert [w["pnr"] for w in watches] == ["INBOX1"]
+
+
+def test_chatdmc_fetch_in_page_capture_auth_lock_proxy_keepalive_and_error_codes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import app.connectors.indigo_guard as guard_mod
+    from app.connectors.indigo import (
+        AccessPartnerSearchAdapter,
+        PortalSessionExpiredError,
+        _parse_flight_search_json,
+        parse_proxy_config,
+    )
+    from app.connectors.indigo_guard import CircuitOpenError, indigo_guard
+    from app.monitor import (
+        PortalOtpRequiredError,
+        auto_relogin_portal_connection,
+        classify_watch_failure,
+    )
+
+    monkeypatch.setattr(guard_mod, "_SEARCH_TEMPLATE_DIR", tmp_path / "search_templates")
+
+    # 1) Diagnostic capture toggle & sanitized search template endpoints
+    indigo_guard.circuit_breaker.reset_manual()
+    saved_tpl = indigo_guard.record_search_template(
+        "access.goindigo.in",
+        {
+            "url": "https://api-6epartner-prod.goindigo.in/flightsearch/v1/search",
+            "method": "POST",
+            "headers": {"Authorization": "Bearer super_secret_token", "x-channel": "web"},
+            "auth_sources": ["localStorage:bw_cntxt_val::bearer"],
+            "body": {
+                "criteria": [
+                    {
+                        "stations": {"originStationCodes": ["BOM"], "destinationStationCodes": ["MAA"]},
+                        "dates": {"beginDate": "2026-12-01"},
+                    }
+                ],
+                "passengers": {"types": [{"type": "ADT", "count": 1}]},
+                "codes": {"promotionCode": ""},
+            },
+        },
+    )
+    assert saved_tpl["headers"]["Authorization"] == "<redacted>"
+    assert saved_tpl["headers"]["x-channel"] == "web"
+
+    # 2) fetchInPage adapter builds parameterized payload & handles 200 / 401 / 403
+    travel = date.today() + timedelta(days=10)
+    dep_dt = datetime.combine(travel, datetime.min.time()) + timedelta(hours=10)
+    arr_dt = dep_dt + timedelta(hours=2)
+
+    class _FakePage:
+        def __init__(self, status: int, body_obj: dict) -> None:
+            self._status = status
+            self._body_obj = body_obj
+            self.last_req: dict | None = None
+
+        def evaluate(self, script: str, arg=None):
+            if "localStorage" in script and arg is None:
+                return {"localStorage:bw_cntxt_val": '{"token":"live_bearer_token_over_20_chars"}'}
+            self.last_req = arg
+            return {
+                "status": self._status,
+                "contentType": "application/json",
+                "text": __import__("json").dumps(self._body_obj),
+            }
+
+    adapter = AccessPartnerSearchAdapter()
+    ok_page = _FakePage(
+        200,
+        {
+            "data": {
+                "trips": [
+                    {
+                        "journeysAvailable": [
+                            {
+                                "designator": {
+                                    "origin": "CCU",
+                                    "destination": "DEL",
+                                    "departure": dep_dt.isoformat(),
+                                    "arrival": arr_dt.isoformat(),
+                                },
+                                "segments": [
+                                    {"identifier": {"carrierCode": "6E", "identifier": "2191"}}
+                                ],
+                                "passengerFares": [
+                                    {
+                                        "productClass": "R",
+                                        "fareClass": "Economy",
+                                        "promoCode": "CORP1",
+                                        "totalFareAmount": 6120.0,
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+        },
+    )
+    raw_json = adapter.search_in_page(
+        ok_page,
+        origin="CCU",
+        destination="DEL",
+        travel_date=travel,
+        corporate_code="corp1",
+        passenger_count=1,
+        template=saved_tpl,
+    )
+    assert raw_json is not None
+    assert ok_page.last_req is not None
+    assert ok_page.last_req["headers"]["authorization"] == "Bearer live_bearer_token_over_20_chars"
+    assert ok_page.last_req["body"]["criteria"][0]["stations"]["originStationCodes"] == ["CCU"]
+    assert ok_page.last_req["body"]["criteria"][0]["stations"]["destinationStationCodes"] == ["DEL"]
+    assert ok_page.last_req["body"]["criteria"][0]["dates"]["beginDate"] == travel.isoformat()
+    assert ok_page.last_req["body"]["codes"]["promotionCode"] == "CORP1"
+    parsed_offers = _parse_flight_search_json(
+        raw_json, origin="CCU", destination="DEL", travel_date=travel, cabin="Economy"
+    )
+    assert len(parsed_offers) == 1
+    assert parsed_offers[0].comparison_status == "comparable"
+    assert parsed_offers[0].corporate_code == "CORP1"
+
+    expired_page = _FakePage(401, {"error": "unauthorized"})
+    with pytest.raises(PortalSessionExpiredError):
+        adapter.search_in_page(
+            expired_page,
+            origin="CCU",
+            destination="DEL",
+            travel_date=travel,
+            corporate_code=None,
+            passenger_count=1,
+            template=saved_tpl,
+        )
+
+    blocked_page = _FakePage(403, {"error": "Access Denied"})
+    with pytest.raises(CircuitOpenError):
+        adapter.search_in_page(
+            blocked_page,
+            origin="CCU",
+            destination="DEL",
+            travel_date=travel,
+            corporate_code=None,
+            passenger_count=1,
+            template=saved_tpl,
+        )
+    indigo_guard.circuit_breaker.reset_manual()
+
+    # 3) Sticky proxy parsing + structured error classification
+    proxy_cfg = parse_proxy_config("http://agent_user:top_secret@isp-proxy.example.com:8080")
+    assert proxy_cfg == {
+        "server": "http://isp-proxy.example.com:8080",
+        "username": "agent_user",
+        "password": "top_secret",
+    }
+    assert classify_watch_failure("IndiGo returned HTTP 403 (Access Forbidden / WAF)")[0] == "AKAMAI_BLOCKED"
+    assert classify_watch_failure("IndiGo returned HTTP 429 (Too Many Requests)")[0] == "RATE_LIMITED"
+
+    # 4) Endpoints + single-flight OTP challenge reuse + keepalive
+    with TestClient(app) as client:
+        cap_on = client.post("/api/v1/connectors/indigo/capture-search-template", json={"enabled": True})
+        assert cap_on.status_code == 200
+        assert cap_on.json()["diagnostic_capture_enabled"] is True
+        client.post("/api/v1/connectors/indigo/capture-search-template", json={"enabled": False})
+
+        tpl_get = client.get("/api/v1/connectors/indigo/search-template")
+        assert tpl_get.status_code == 200
+        assert "access.goindigo.in" in tpl_get.json()["templates"]
+
+        conn_resp = client.post(
+            "/api/v1/connectors/indigo/connect",
+            json={
+                "account_role": "search_pricing",
+                "login_id": "IND137094",
+                "password": "secret-password",
+                "otp_email_id": "otp@example.com",
+                "proxy_url": "http://agent_user:top_secret@isp-proxy.example.com:8080",
+            },
+        )
+        assert conn_resp.status_code == 200
+        body = conn_resp.json()
+        assert body["has_proxy"] is True
+        assert body["proxy_masked"] == "http://***@isp-proxy.example.com:8080"
+        assert "top_secret" not in str(body)
+        assert body["otp_challenge_id"]
+
+        client.post(
+            "/api/v1/connectors/indigo/verify-otp",
+            json={"account_role": "search_pricing", "otp_code": "123456"},
+        )
+        keep_resp = client.post("/api/v1/connectors/indigo/keepalive")
+        assert keep_resp.status_code == 200
+        assert keep_resp.json()["outcomes"][0]["status"] == "alive"
+
+    # Single-flight lock reuses existing active challenge without triggering start_login twice
+    login_calls = {"n": 0}
+
+    def _counting_start(**kwargs):
+        login_calls["n"] += 1
+        return ("awaiting_otp", None, None)
+
+    monkeypatch.setattr(CONNECTORS["indigo"], "start_login", _counting_start)
+    with db_module.SessionLocal() as db:
+        conn = db.scalar(select(db_module.VendorConnection).where(db_module.VendorConnection.account_role == "search_pricing"))
+        assert conn is not None
+        conn.status = "error"
+        db.commit()
+        first_cid = None
+        with pytest.raises(PortalOtpRequiredError) as e1:
+            auto_relogin_portal_connection(db, conn)
+        first_cid = e1.value.challenge_id
+        with pytest.raises(PortalOtpRequiredError) as e2:
+            auto_relogin_portal_connection(db, conn)
+        assert e2.value.challenge_id == first_cid
+        assert login_calls["n"] == 1
+
+
+def test_redacted_user_key_guard_spa_redirect_and_cooldown_status_preservation(tmp_path) -> None:
+    from datetime import date as _date
+
+    from playwright.sync_api import Error as PlaywrightError
+
+    from app.connectors.indigo import (
+        _LIVE_RUNTIME_HEADERS,
+        AccessPartnerSearchAdapter,
+        _goto_resilient,
+    )
+    from app.connectors.indigo_guard import CircuitOpenError, indigo_guard
+    from app.db import Base, VendorConnection
+
+    # 1. Redacted User_key with empty runtime headers must refuse fetchInPage (prevent headerless 403).
+    adapter = AccessPartnerSearchAdapter()
+    saved_tpl = {
+        "url": "https://api-6epartner-prod.goindigo.in/flightsearch/v1/search",
+        "method": "POST",
+        "headers": {"Content-Type": "application/json", "User_key": "<redacted>"},
+        "auth_sources": [],
+        "body": {
+            "trips": [{"origin": "CCU", "destination": "IXC", "departureDate": "2026-12-27"}],
+            "passengers": {"types": [{"type": "ADT", "count": 1}]},
+        },
+    }
+
+    class _MinPage:
+        def evaluate(self, _script: str):
+            return {}
+
+    page = _MinPage()
+    assert (
+        adapter.build_request(
+            page,
+            origin="DEL",
+            destination="BOM",
+            travel_date=_date(2026, 12, 28),
+            corporate_code=None,
+            passenger_count=1,
+            template=saved_tpl,
+            runtime_headers={},
+        )
+        is None
+    )
+    rebuilt = adapter.build_request(
+        page,
+        origin="DEL",
+        destination="BOM",
+        travel_date=_date(2026, 12, 28),
+        corporate_code=None,
+        passenger_count=1,
+        template=saved_tpl,
+        runtime_headers={"User_key": "live-partner-key"},
+    )
+    assert rebuilt is not None
+    assert rebuilt["headers"]["User_key"] == "live-partner-key"
+
+    # 2. SPA redirect during page.goto must settle cleanly rather than crash.
+    class _RedirectPage:
+        def __init__(self) -> None:
+            self.load_waits = 0
+
+        def goto(self, _url: str, **_kwargs):
+            raise PlaywrightError(
+                'Page.goto: Navigation to "https://access.goindigo.in/" is interrupted by another navigation to "https://access.goindigo.in/"'
+            )
+
+        def wait_for_load_state(self, _state: str, timeout: int = 15000) -> None:
+            assert timeout >= 1000
+            self.load_waits += 1
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            return None
+
+    rpage = _RedirectPage()
+    assert _goto_resilient(rpage, "https://access.goindigo.in/") is None
+    assert rpage.load_waits == 1
+
+    # 3. CircuitOpenError during connect must return 429 and preserve healthy connection status.
+    _LIVE_RUNTIME_HEADERS.clear()
+    db_path = tmp_path / "cooldown_test.db"
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    test_engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"check_same_thread": False}, future=True
+    )
+    Base.metadata.create_all(bind=test_engine)
+    session_cls = sessionmaker(bind=test_engine, autoflush=False, autocommit=False, future=True)
+    db = session_cls()
+    try:
+        conn = VendorConnection(
+            tenant_id="default_agency",
+            vendor_code="indigo",
+            account_role="search_pricing",
+            login_id="SEC123",
+            encrypted_password="enc",
+            otp_email_id="sec@example.com",
+            status="connected",
+            last_error=None,
+        )
+        db.add(conn)
+        db.commit()
+
+        from unittest.mock import patch
+
+        from fastapi import HTTPException
+
+        from app.main import ConnectorConnectRequest, connect_indigo
+
+        with patch(
+            "app.connectors.indigo.IndigoConnector.start_login",
+            side_effect=CircuitOpenError(
+                "IndiGo cooldown active (15 min remaining)",
+                remaining_seconds=900,
+                status_label="rate_limited",
+            ),
+        ):
+            try:
+                connect_indigo(
+                    ConnectorConnectRequest(
+                        account_role="search_pricing",
+                        login_id="SEC123",
+                        password="secret",
+                        otp_email_id="sec@example.com",
+                    ),
+                    db=db,
+                )
+                raise AssertionError("Expected HTTPException 429")
+            except HTTPException as exc:
+                assert exc.status_code == 429
+        db.refresh(conn)
+        assert conn.status == "connected"
+        assert conn.last_error is None
+    finally:
+        db.close()
+        test_engine.dispose()
+        indigo_guard.circuit_breaker.reset_manual()
+

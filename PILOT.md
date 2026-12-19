@@ -7,11 +7,11 @@ block the secondary search account, (2) checks find like-for-like corporate fare
 ## Before day 1 (about 1 hour)
 
 1. Office laptop set up with `desktop\setup.ps1` (see README "Office Laptop").
-2. Suppliers page: connect the **main** account (PNR import) and the **secondary corporate**
-   account (fare search). Enter OTPs when asked.
-3. Agent Portal -> My Report: download the Transaction Report for the **last 6 months** and use
-   **Import Transaction Report** on the Price Watch page. Note the counts it shows
-   (active PNRs, journeys watched, fare unknown).
+2. Suppliers page: connect only the **secondary corporate** account (fare search). The main
+   account is never automated: IndiGo refuses logins from the automated browser.
+3. In your **normal Chrome**, Agent Portal -> My Report: download the Transaction Report for
+   the **last 6 months**. The app imports it from Downloads within 30 seconds; the Price Watch
+   page shows the counts (active PNRs, journeys watched).
 4. Set `INDIGO_ESTIMATED_REBOOK_COST_PER_PAX` in `.env` to your corporate fares' real
    cancellation charge, then restart the app.
 5. Run the one-day search test while staff are in the office:
@@ -23,8 +23,8 @@ block the secondary search account, (2) checks find like-for-like corporate fare
 
 ## Every day of the pilot (10 minutes)
 
-- Morning: Price Watch page -> **Sync PNRs** (or import a fresh report) so new bookings and
-  cancellations are picked up.
+- Morning: download a fresh Transaction Report in normal Chrome so new bookings and
+  cancellations are picked up (imported automatically from Downloads).
 - Look at **Failing** cards. `OTP_REQUIRED` / `SEARCH_ACCOUNT_NOT_CONNECTED`: reconnect on
   Suppliers. `CORPORATE_FARE_UNAVAILABLE`: note the corporate code.
 - For every card showing a price drop: open IndiGo with the secondary account, search the same

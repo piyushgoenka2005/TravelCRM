@@ -6,6 +6,7 @@ import {
   connectIndigoNdc,
   ConnectorPublic,
   getIndiGoGuardStatus,
+  getIndiGoSearchTemplates,
   IndiGoGuardSnapshot,
   inspectIndiGoManageBooking,
   listConnectors,
@@ -13,7 +14,10 @@ import {
   NdcConnectionPublic,
   OtpChallenge,
   resetIndiGoCooldown,
+  runIndiGoKeepalive,
+  SearchTemplateSummary,
   syncNdcPnrs,
+  toggleIndiGoDiagnosticCapture,
 } from "../lib/api";
 
 function formatStatusLabel(status?: string): string {
@@ -55,26 +59,30 @@ export function ConnectorsPage() {
   const [password, setPassword] = useState("");
   const [otpEmail, setOtpEmail] = useState("");
   const [imapAppPassword, setImapAppPassword] = useState("");
+  const [proxyUrl, setProxyUrl] = useState("");
 
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [guardSnap, setGuardSnap] = useState<IndiGoGuardSnapshot | null>(null);
+  const [searchTemplates, setSearchTemplates] = useState<Record<string, SearchTemplateSummary>>({});
   const [guardBusy, setGuardBusy] = useState(false);
   const [mbPnr, setMbPnr] = useState("");
   const [mbLastName, setMbLastName] = useState("");
 
   async function refresh() {
     try {
-      const [ndc, portal, guard] = await Promise.all([
+      const [ndc, portal, guard, tplResp] = await Promise.all([
         listNdcConnections(),
         listConnectors(),
         getIndiGoGuardStatus(),
+        getIndiGoSearchTemplates().catch(() => null),
       ]);
       setNdcList(ndc);
       setConnectors(portal);
       setGuardSnap(guard);
+      if (tplResp) setSearchTemplates(tplResp.templates);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load suppliers");
     }
@@ -153,6 +161,7 @@ export function ConnectorsPage() {
     setPassword("");
     setOtpEmail(existing?.otp_email_id ?? "");
     setImapAppPassword("");
+    setProxyUrl("");
     setEditingRole(role);
     setShowNdcForm(false);
     setOtpChallenge(null);
@@ -173,10 +182,12 @@ export function ConnectorsPage() {
         password,
         otp_email_id: otpEmail.trim(),
         imap_app_password: imapAppPassword.trim() || undefined,
+        proxy_url: proxyUrl.trim() || undefined,
       });
       setEditingRole(null);
       setPassword("");
       setImapAppPassword("");
+      setProxyUrl("");
       if (updated.status === "connected") {
         setNotice(
           updated.imap_auto_otp
@@ -188,6 +199,8 @@ export function ConnectorsPage() {
           account_role: editingRole,
           otp_email_id: updated.otp_email_id,
           login_id: updated.login_id,
+          challenge_id: updated.otp_challenge_id ?? null,
+          expires_at: updated.otp_challenge_expires_at ?? null,
           message: `OTP sent to ${updated.otp_email_id}`,
         });
       } else if (updated.status === "error" && updated.last_error) {
@@ -258,7 +271,8 @@ export function ConnectorsPage() {
                   IndiGo Isolated Web Session &amp; Anti-Block Guard
                 </h3>
                 <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-                  Max 1 Concurrent · 8/min · 60/hr · 6 Whitelisted Origins
+                  Max 1 Concurrent · {guardSnap?.rate_limiter.max_per_minute ?? 3}/min ·{" "}
+                  {guardSnap?.rate_limiter.max_per_hour ?? 60}/hr · fetchInPage Ready
                 </span>
               </div>
               <p className="mt-1 text-xs text-slate-600">
@@ -352,6 +366,65 @@ export function ConnectorsPage() {
               Refresh Guard Status
             </button>
 
+            <button
+              type="button"
+              disabled={guardBusy}
+              onClick={async () => {
+                setGuardBusy(true);
+                setError(null);
+                try {
+                  const res = await runIndiGoKeepalive();
+                  setGuardSnap(res.guard);
+                  setNotice(
+                    res.outcomes.length > 0
+                      ? `Keepalive ran: ${res.outcomes.map((o) => `${o.role}=${o.status}`).join(", ")}`
+                      : "No connected portal sessions needed keepalive."
+                  );
+                  await refresh();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : "Keepalive check failed");
+                } finally {
+                  setGuardBusy(false);
+                }
+              }}
+              className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+            >
+              Session Keepalive
+            </button>
+
+            <button
+              type="button"
+              disabled={guardBusy}
+              onClick={async () => {
+                setGuardBusy(true);
+                setError(null);
+                try {
+                  const next = !guardSnap?.diagnostic_capture_enabled;
+                  const res = await toggleIndiGoDiagnosticCapture(next);
+                  setGuardSnap(res.guard);
+                  setSearchTemplates(res.templates);
+                  setNotice(
+                    next
+                      ? "Diagnostic search request capture enabled for next search."
+                      : "Diagnostic search request capture turned off."
+                  );
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : "Failed to toggle capture");
+                } finally {
+                  setGuardBusy(false);
+                }
+              }}
+              className={`rounded-xl border px-3.5 py-2 text-xs font-semibold disabled:opacity-60 ${
+                guardSnap?.diagnostic_capture_enabled
+                  ? "border-amber-300 bg-amber-50 text-amber-800"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              {guardSnap?.diagnostic_capture_enabled
+                ? "Capture 1 Search: ON"
+                : "Capture 1 Search"}
+            </button>
+
             {guardSnap?.circuit_breaker.state === "open" && (
               <button
                 type="button"
@@ -376,6 +449,19 @@ export function ConnectorsPage() {
               </button>
             )}
           </div>
+
+          {Object.keys(searchTemplates).length > 0 && (
+            <div className="rounded-xl border border-slate-200/80 bg-white p-3 text-[11px] text-slate-600">
+              <div className="font-semibold text-slate-800">
+                Captured fetchInPage Templates ({Object.keys(searchTemplates).join(", ")})
+              </div>
+              {Object.values(searchTemplates).map((tpl) => (
+                <div key={tpl.host} className="mt-1 font-mono text-[10px] text-slate-500">
+                  {tpl.method} {tpl.url} ({tpl.captured_at ? formatIstTime(tpl.captured_at) : "cached"})
+                </div>
+              ))}
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <input
@@ -645,7 +731,17 @@ export function ConnectorsPage() {
                       >
                         {conn.imap_auto_otp ? "Auto-OTP Active" : "Manual OTP only"}
                       </span>
+                      {conn.has_proxy && conn.proxy_masked && (
+                        <span className="ml-1.5 rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-[#5B4CE4]">
+                          Proxy {conn.proxy_masked}
+                        </span>
+                      )}
                     </div>
+                    {conn.last_keepalive_at && (
+                      <div className="text-[11px] text-slate-500">
+                        Last Keepalive: <strong>{formatIstTime(conn.last_keepalive_at)}</strong>
+                      </div>
+                    )}
                     {conn.last_error && (
                       <div className="pt-1 text-red-600">{conn.last_error}</div>
                     )}
@@ -741,6 +837,15 @@ export function ConnectorsPage() {
               <span className="mt-1 block text-[11px] font-normal text-slate-400">
                 Optional: leaves manual web OTP dialog active unless configured.
               </span>
+            </label>
+            <label className="text-xs font-semibold text-slate-600 sm:col-span-2">
+              Sticky Residential / ISP Proxy URL (optional)
+              <input
+                value={proxyUrl}
+                onChange={(e) => setProxyUrl(e.target.value)}
+                placeholder="http://user:password@proxy-host:port (leave blank for direct connection)"
+                className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#5B4CE4] focus:outline-none"
+              />
             </label>
           </div>
           <div className="flex gap-2">

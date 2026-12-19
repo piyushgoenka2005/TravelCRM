@@ -42,6 +42,8 @@ import {
   SaaSPriceWatchItem,
   describePnrReportSync,
   importTransactionReport,
+  getReportInboxStatus,
+  ReportInboxStatus,
   startAsyncPriceCheck,
   syncMainAccountPnrs,
   syncNdcPnrs,
@@ -112,6 +114,8 @@ export function PriceWatchPage() {
   const [cardBusyId, setCardBusyId] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<JobRunItem | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [inbox, setInbox] = useState<ReportInboxStatus | null>(null);
+  const lastInboxImport = useRef<string | null | undefined>(undefined);
   const reportInputRef = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
@@ -161,6 +165,31 @@ export function PriceWatchPage() {
 
   useEffect(() => {
     void refresh();
+  }, []);
+
+  // Reports downloaded in normal Chrome are imported by the desktop app; reload when one lands.
+  useEffect(() => {
+    let cancelled = false;
+    async function pollInbox() {
+      try {
+        const status = await getReportInboxStatus();
+        if (cancelled) return;
+        setInbox(status);
+        const stamp = status.last_import?.imported_at ?? null;
+        if (lastInboxImport.current !== undefined && stamp !== lastInboxImport.current) {
+          await refresh();
+        }
+        lastInboxImport.current = stamp;
+      } catch {
+        // Older API without the inbox endpoint: keep the page working.
+      }
+    }
+    void pollInbox();
+    const timer = window.setInterval(pollInbox, 30000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -494,6 +523,7 @@ export function PriceWatchPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {inbox?.main_account_automation !== false && (
           <button
             type="button"
             disabled={busy || activeJob?.status === "running"}
@@ -503,6 +533,7 @@ export function PriceWatchPage() {
             <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
             Sync PNRs
           </button>
+          )}
           <input
             ref={reportInputRef}
             type="file"
@@ -661,6 +692,41 @@ export function PriceWatchPage() {
           </div>
         )}
 
+      {inbox && !inbox.main_account_automation && (
+        <div className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-700">
+          <span className="font-semibold">Bookings:</span> download the Transaction Report in your
+          normal Chrome (Agent Portal &rarr; My Report).{" "}
+          {inbox.enabled ? (
+            <>
+              It is imported automatically from <span className="font-mono">{inbox.folder}</span>.{" "}
+            </>
+          ) : (
+            <>Then use Import Transaction Report. </>
+          )}
+          {inbox.last_import ? (
+            inbox.last_import.error ? (
+              <span className="text-red-700">
+                Last file {inbox.last_import.file} failed: {inbox.last_import.error}
+              </span>
+            ) : (
+              <span className="text-slate-500">
+                Last import: {inbox.last_import.file},{" "}
+                {new Date(inbox.last_import.imported_at).toLocaleString("en-IN", {
+                  timeZone: "Asia/Kolkata",
+                  day: "2-digit",
+                  month: "short",
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}{" "}
+                IST &middot; {inbox.last_import.active_pnrs ?? 0} active PNRs,{" "}
+                {inbox.last_import.legs_to_watch ?? inbox.last_import.fetched ?? 0} journeys watched
+              </span>
+            )
+          ) : (
+            <span className="text-amber-700">No report imported yet.</span>
+          )}
+        </div>
+      )}
       {statusMessage && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800">
           {statusMessage}

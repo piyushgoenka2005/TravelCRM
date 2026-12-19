@@ -1,13 +1,17 @@
+import copy
 import csv
 import io
 import json
 import logging
 import queue
+import random
 import re
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -19,8 +23,10 @@ from app.connectors.indigo_guard import (
     INDIGO_MANAGE_BOOKING_URL,
     CircuitOpenError,
     RequestPriority,
+    acquire_auth_lock,
     detect_indigo_block_reason,
     indigo_guard,
+    is_whitelisted_indigo_search_url,
     is_whitelisted_indigo_url,
 )
 from app.db import settings
@@ -33,6 +39,82 @@ INDIGO_HOME_URL = "https://www.goindigo.in/"
 INDIGO_SEARCH_FORM_SELECTOR = ".search-widget-form-body__from"
 _SEARCH_INFLIGHT: dict[tuple[Any, ...], Future[list[FlightOffer]]] = {}
 _SEARCH_INFLIGHT_LOCK = threading.Lock()
+_LIVE_RUNTIME_HEADERS: dict[str, dict[str, str]] = {}
+_FORBIDDEN_FETCH_HEADERS = {
+    "host",
+    "content-length",
+    "cookie",
+    "connection",
+    "user-agent",
+    "origin",
+    "referer",
+    "accept-encoding",
+}
+_CAPTURE_INIT_SCRIPT = """
+(() => {
+  if (window.__twCaptureInstalled) return;
+  window.__twCaptureInstalled = true;
+  window.__twCapturedSearchReqs = [];
+  const isTarget = (u) => {
+    const low = String(u || "").toLowerCase();
+    return low.includes("flight/search") || low.includes("flightsearch") || low.includes("availability");
+  };
+  const recordReq = (url, method, headers, body) => {
+    try {
+      if (!isTarget(url)) return;
+      let parsedBody = body;
+      if (typeof body === "string") {
+        try { parsedBody = JSON.parse(body); } catch { /* keep raw string */ }
+      }
+      window.__twCapturedSearchReqs.push({
+        url: String(url),
+        method: String(method || "POST").toUpperCase(),
+        headers: headers || {},
+        body: parsedBody,
+        ts: Date.now(),
+      });
+      if (window.__twCapturedSearchReqs.length > 10) {
+        window.__twCapturedSearchReqs.shift();
+      }
+    } catch { /* ignore capture hook error */ }
+  };
+  if (typeof window.fetch === "function") {
+    window.fetch = new Proxy(window.fetch, {
+      apply(target, thisArg, argList) {
+        try {
+          const [input, init] = argList;
+          const url = typeof input === "string" ? input : (input && input.url) || "";
+          const method = (init && init.method) || (input && input.method) || "GET";
+          const headers = {};
+          const rawH = (init && init.headers) || (input && input.headers);
+          if (rawH && typeof rawH.forEach === "function") {
+            rawH.forEach((v, k) => { headers[k] = v; });
+          } else if (rawH && typeof rawH === "object") {
+            for (const [k, v] of Object.entries(rawH)) headers[k] = String(v);
+          }
+          recordReq(url, method, headers, init && init.body);
+        } catch { /* never block page fetch */ }
+        return Reflect.apply(target, thisArg, argList);
+      },
+    });
+  }
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  const origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function(method, url) {
+    this.__twMeta = { url: String(url || ""), method: String(method || "GET"), headers: {} };
+    return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+    if (this.__twMeta) this.__twMeta.headers[String(name)] = String(value);
+    return origSetHeader.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function(body) {
+    if (this.__twMeta) recordReq(this.__twMeta.url, this.__twMeta.method, this.__twMeta.headers, body);
+    return origSend.apply(this, arguments);
+  };
+})();
+"""
 
 # Optional ancillary fee columns in IndiGo Transaction Reports that inflate total vs. base airfare
 _ADDON_COLUMNS = (
@@ -109,7 +191,7 @@ def _parse_search_datetime(raw: Any) -> datetime | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
     try:
-        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(raw.strip())
     except ValueError:
         return None
     if parsed.tzinfo is None:
@@ -384,23 +466,36 @@ def _record_whitelisted_response(resp: Any) -> None:
 
 
 def _fill_field(locator: Any, text: str) -> None:
-    """Fill a visible supplier form field using Playwright's standard locator action."""
+    """Type with brief human-like pacing, falling back cleanly to `.fill()` for mocks/fallbacks."""
+    try:
+        locator.click(timeout=10000)
+        locator.fill("", timeout=10000)
+        locator.press_sequentially(text, delay=random.randint(55, 130))
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Paced typing fallback to .fill(): %s", exc)
     locator.fill(text, timeout=10000)
 
 
 def _click_control(locator: Any, *, force: bool = False) -> None:
-    """Click a supplier control using Playwright's standard actionability checks."""
+    """Click a control with natural mouse movement when available, falling back to `.click()`."""
+    try:
+        page = getattr(locator, "page", None)
+        box = locator.bounding_box()
+        if page is not None and box:
+            tx = box["x"] + box["width"] / 2.0 + random.uniform(-2.5, 2.5)
+            ty = box["y"] + box["height"] / 2.0 + random.uniform(-2.0, 2.0)
+            page.mouse.move(tx, ty, steps=10)
+            page.wait_for_timeout(random.randint(60, 140))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Mouse move skipped: %s", exc)
     locator.click(force=force, timeout=10000)
 
 
 def _drain_captured_events(page: Any) -> list[dict[str, Any]]:
-    """Inspect recent captured events on the guard for any HTTP 403/429 blocks."""
+    """Return recent whitelisted diagnostic events without re-tripping on stale history."""
     snap = indigo_guard.snapshot()
-    events = snap.get("recent_events") or []
-    for ev in events:
-        if int(ev.get("status") or 0) in (403, 429):
-            raise indigo_guard.trip_block(status_code=int(ev.get("status")))
-    return events
+    return snap.get("recent_events") or []
 
 
 def _assert_page_not_blocked(page: Any, *, status_code: int | None = None) -> None:
@@ -421,6 +516,59 @@ def _assert_page_not_blocked(page: Any, *, status_code: int | None = None) -> No
         )
 
 
+_AKAMAI_BOT_COOKIES = {"_abck", "bm_sz", "bm_sv", "bm_mi", "ak_bmsc"}
+
+
+def _clear_akamai_bot_cookies(page: Any) -> None:
+    """Clear Akamai WAF bot cookies on HTTP/2 connection resets without wiping session."""
+    ctx = getattr(page, "context", None)
+    if ctx is None:
+        return
+    try:
+        existing = ctx.cookies()
+    except Exception:  # noqa: BLE001
+        return
+    keep = [
+        cookie
+        for cookie in existing
+        if not (
+            cookie.get("name") in _AKAMAI_BOT_COOKIES
+            and "goindigo.in" in str(cookie.get("domain") or "").lower()
+        )
+    ]
+    if len(keep) == len(existing):
+        return
+    try:
+        ctx.clear_cookies()
+        if keep:
+            ctx.add_cookies(keep)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not refresh Akamai cookies: %s", exc)
+
+
+def _goto_resilient(page: Any, url: str, *, timeout: int = 30000) -> Any:
+    """Navigate cleanly, recovering from Akamai HTTP/2 resets and SPA redirect races."""
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        return page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    except PlaywrightError as exc:
+        low = str(exc).lower()
+        if "interrupted by another navigation" in low:
+            logger.info("IndiGo SPA redirected during navigation to %s; settling.", url)
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except PlaywrightError:
+                pass
+            page.wait_for_timeout(600)
+            return None
+        if "err_http2_protocol_error" not in low:
+            raise
+        logger.info("IndiGo HTTP/2 connection reset on %s; refreshing Akamai cookies and retrying.", url)
+        _clear_akamai_bot_cookies(page)
+        return page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+
+
 def _is_explore_destination_page(url: str) -> bool:
     return urlsplit(url).path.lower().rstrip("/") == "/explore-destination.html"
 
@@ -428,12 +576,12 @@ def _is_explore_destination_page(url: str) -> bool:
 def _open_flight_search_page(page: Any) -> None:
     from playwright.sync_api import Error as PlaywrightError
 
-    response = page.goto(settings.indigo_search_url, wait_until="domcontentloaded", timeout=30000)
+    response = _goto_resilient(page, settings.indigo_search_url, timeout=30000)
     _assert_page_not_blocked(page, status_code=response.status if response else None)
 
     if _is_explore_destination_page(page.url):
-        logger.info("IndiGo redirected to Explore Destination; returning to the homepage.")
-        response = page.goto(INDIGO_HOME_URL, wait_until="domcontentloaded", timeout=30000)
+        logger.info("IndiGo redirected to Explore Destination; returning to search URL.")
+        response = _goto_resilient(page, settings.indigo_search_url or INDIGO_HOME_URL, timeout=30000)
         _assert_page_not_blocked(page, status_code=response.status if response else None)
 
     try:
@@ -536,30 +684,114 @@ def _is_target_closed_error(exc: BaseException) -> bool:
     return False
 
 
-class _PlaywrightRoleActor:
-    """Thread-confined, self-healing Playwright browser session for one IndiGo account role."""
+def parse_proxy_config(raw_proxy_url: str | None) -> dict[str, str] | None:
+    """Parse an HTTP/HTTPS/SOCKS5 sticky proxy URL into Playwright's proxy dict cleanly."""
+    cleaned = (raw_proxy_url or "").strip()
+    if not cleaned:
+        return None
+    if "://" not in cleaned:
+        cleaned = f"http://{cleaned}"
+    parsed = urlsplit(cleaned)
+    if not parsed.scheme or not parsed.hostname:
+        raise ValueError("Invalid proxy URL (expected e.g. http://user:pass@host:port).")
+    server = f"{parsed.scheme}://{parsed.hostname}"
+    if parsed.port:
+        server = f"{server}:{parsed.port}"
+    cfg: dict[str, str] = {"server": server}
+    if parsed.username is not None:
+        cfg["username"] = parsed.username
+    if parsed.password is not None:
+        cfg["password"] = parsed.password
+    return cfg
 
-    def __init__(self, role: str) -> None:
+
+def _resolve_profile_dir(tenant_id: str, role: str) -> Path:
+    """Scope Playwright persistent profiles per tenant while preserving default_agency legacy path."""
+    norm_tenant = (tenant_id or "default_agency").strip() or "default_agency"
+    safe_tenant = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in norm_tenant)
+    tenant_dir = PROFILE_ROOT / safe_tenant / role
+    if norm_tenant == "default_agency" and not tenant_dir.exists():
+        legacy_dir = PROFILE_ROOT / role
+        if legacy_dir.exists():
+            return legacy_dir
+    return tenant_dir
+
+
+def _context_has_akamai_cookies(context: Any) -> bool:
+    """Return True if the browser context already holds Akamai telemetry cookies."""
+    try:
+        for cookie in context.cookies():
+            if (
+                cookie.get("name") in {"_abck", "bm_sz"}
+                and "goindigo.in" in str(cookie.get("domain") or "").lower()
+            ):
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _ensure_cold_akamai_settle(context: Any, page: Any) -> None:
+    """On cold sessions without Akamai cookies, let sensor JS settle ~12-15s before login/API calls."""
+    if _context_has_akamai_cookies(context):
+        return
+    settle_s = min(15.0, max(0.0, float(settings.indigo_cold_settle_seconds)))
+    if settle_s <= 0:
+        return
+    deadline_ms = int(settle_s * 1000)
+    elapsed_ms = 0
+    while elapsed_ms < deadline_ms:
+        step_ms = min(1500, deadline_ms - elapsed_ms)
+        page.wait_for_timeout(step_ms)
+        elapsed_ms += step_ms
+        if elapsed_ms >= 10000 and _context_has_akamai_cookies(context):
+            break
+
+
+class _PlaywrightRoleActor:
+    """Thread-confined, self-healing Playwright browser session for one tenant + IndiGo role."""
+
+    def __init__(
+        self, role: str, *, tenant_id: str = "default_agency", proxy_url: str | None = None
+    ) -> None:
         self.role = role
+        self.tenant_id = (tenant_id or "default_agency").strip() or "default_agency"
+        self._proxy_url = (proxy_url or "").strip() or None
+        self._pending_relaunch = False
         self._tasks: queue.Queue[
             tuple[Callable[[Any, Any], Any], queue.Queue[tuple[bool, Any]], threading.Event]
         ] = queue.Queue(maxsize=8)
-        self._thread = threading.Thread(target=self._run_loop, name=f"indigo-pw-{role}", daemon=True)
+        self._thread = threading.Thread(
+            target=self._run_loop, name=f"indigo-pw-{self.tenant_id[:8]}-{role}", daemon=True
+        )
         self._thread.start()
+
+    def reconfigure_proxy(self, proxy_url: str | None) -> None:
+        cleaned = (proxy_url or "").strip() or None
+        if cleaned != self._proxy_url:
+            self._proxy_url = cleaned
+            self._pending_relaunch = True
 
     def _open_context(self, pw: Any, profile_dir: Path) -> Any:
         from playwright.sync_api import Error as PlaywrightError
 
-        chrome_args = ["--window-size=1280,900"]
+        chrome_args = [
+            "--disable-blink-features=AutomationControlled",
+            "--window-size=1280,900",
+        ]
         launch_kwargs: dict[str, Any] = {
             "user_data_dir": str(profile_dir.resolve()),
             "headless": settings.indigo_headless,
             "accept_downloads": True,
+            "ignore_default_args": ["--enable-automation"],
             "args": chrome_args,
             # Keep Chrome's normal security sandbox (Playwright turns it off by default,
             # which shows the "--no-sandbox" warning bar).
             "chromium_sandbox": True,
         }
+        proxy_cfg = parse_proxy_config(self._proxy_url)
+        if proxy_cfg:
+            launch_kwargs["proxy"] = proxy_cfg
         if settings.indigo_browser_channel:
             launch_kwargs["channel"] = settings.indigo_browser_channel
         try:
@@ -568,11 +800,24 @@ class _PlaywrightRoleActor:
             launch_kwargs.pop("channel", None)
             context = pw.chromium.launch_persistent_context(**launch_kwargs)
 
+        try:
+            context.add_init_script(_CAPTURE_INIT_SCRIPT)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Skipped search capture init script: %s", exc)
         context.on("response", _record_whitelisted_response)
         return context
 
     def _ensure_live_page(self, pw: Any, profile_dir: Path, context: Any, page: Any) -> tuple[Any, Any]:
         from playwright.sync_api import Error as PlaywrightError
+
+        if self._pending_relaunch and context is not None:
+            self._pending_relaunch = False
+            try:
+                context.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Proxy relaunch close skipped: %s", exc)
+            context = None
+            page = None
 
         if context is not None:
             try:
@@ -591,7 +836,7 @@ class _PlaywrightRoleActor:
     def _run_loop(self) -> None:
         from playwright.sync_api import sync_playwright
 
-        profile_dir = PROFILE_ROOT / self.role
+        profile_dir = _resolve_profile_dir(self.tenant_id, self.role)
         profile_dir.mkdir(parents=True, exist_ok=True)
 
         with sync_playwright() as pw:
@@ -611,7 +856,8 @@ class _PlaywrightRoleActor:
                             if not _is_target_closed_error(exc):
                                 raise
                             logger.info(
-                                "Playwright session (%s) closed; relaunching fresh window cleanly.",
+                                "Playwright session (%s/%s) closed; relaunching fresh window cleanly.",
+                                self.tenant_id,
                                 self.role,
                             )
                             try:
@@ -652,16 +898,46 @@ class _PlaywrightRoleActor:
         raise payload
 
 
-_ACTORS: dict[str, _PlaywrightRoleActor] = {}
+_ACTORS: dict[tuple[str, str], _PlaywrightRoleActor] = {}
 _ACTORS_LOCK = threading.Lock()
+_ACTOR_CTX_TENANT: ContextVar[str] = ContextVar("indigo_actor_tenant", default="default_agency")
+_ACTOR_CTX_PROXY: ContextVar[str | None] = ContextVar("indigo_actor_proxy", default=None)
 
 
-def _get_actor(role: str) -> _PlaywrightRoleActor:
+@contextmanager
+def actor_context(
+    *, tenant_id: str = "default_agency", proxy_url: str | None = None
+) -> Iterator[None]:
+    """Bind tenant_id and sticky proxy URL for the current IndiGo portal operation."""
+    t_tok = _ACTOR_CTX_TENANT.set((tenant_id or "default_agency").strip() or "default_agency")
+    p_tok = _ACTOR_CTX_PROXY.set(proxy_url)
+    try:
+        yield
+    finally:
+        _ACTOR_CTX_TENANT.reset(t_tok)
+        _ACTOR_CTX_PROXY.reset(p_tok)
+
+
+def _effective_tenant_proxy(
+    tenant_id: str, proxy_url: str | None
+) -> tuple[str, str | None]:
+    eff_tenant = tenant_id if tenant_id != "default_agency" else _ACTOR_CTX_TENANT.get()
+    eff_proxy = proxy_url if proxy_url is not None else _ACTOR_CTX_PROXY.get()
+    return eff_tenant, eff_proxy
+
+
+def _get_actor(
+    role: str, *, tenant_id: str = "default_agency", proxy_url: str | None = None
+) -> _PlaywrightRoleActor:
+    norm_tenant = (tenant_id or "default_agency").strip() or "default_agency"
+    key = (norm_tenant, role)
     with _ACTORS_LOCK:
-        actor = _ACTORS.get(role)
+        actor = _ACTORS.get(key)
         if actor is None:
-            actor = _PlaywrightRoleActor(role)
-            _ACTORS[role] = actor
+            actor = _PlaywrightRoleActor(role, tenant_id=norm_tenant, proxy_url=proxy_url)
+            _ACTORS[key] = actor
+        elif proxy_url is not None:
+            actor.reconfigure_proxy(proxy_url)
         return actor
 
 
@@ -685,22 +961,45 @@ def _page_has_captcha(page: Any) -> bool:
         return False
 
 
-def _is_portal_authenticated(page: Any) -> bool:
+_PORTAL_AUTH_TEXT_MARKERS = (
+    "log out",
+    "logout",
+    "sign out",
+    "fund upload",
+    "view gst invoice",
+    "my profile",
+)
+
+
+def _is_portal_authenticated(page: Any, *, allow_agent_bal: bool = True) -> bool:
     from playwright.sync_api import Error as PlaywrightError
 
     try:
-        user_id_inputs = page.locator("input[name='userId']")
+        user_id_inputs = page.locator("input[name='userId'], input[placeholder*='User Id' i]")
         if user_id_inputs.count() > 0 and user_id_inputs.first.is_visible():
             return False
+        pwd_inputs = page.locator("input[type='password']")
+        if pwd_inputs.count() > 0 and pwd_inputs.first.is_visible():
+            return False
         otp_inputs = page.locator(
-            "input[placeholder*='OTP' i], input[name*='otp' i], input[id*='otp' i]"
+            "input[placeholder*='OTP' i], input[name*='otp' i], input[id*='otp' i], "
+            "input[autocomplete='one-time-code'], input[maxlength='1']"
         )
         if otp_inputs.count() > 0 and otp_inputs.first.is_visible():
             return False
         body = page.inner_text("body").lower()
-        if "partner login" in body:
+        if any(
+            marker in body
+            for marker in ("partner login", "enter otp", "one time password", "resend otp")
+        ):
             return False
-        return "log out" in body or "logout" in body or "sign out" in body or "agent bal" in body
+        if any(marker in body for marker in _PORTAL_AUTH_TEXT_MARKERS) or _has_non_anonymous_token(
+            page
+        ):
+            return True
+        # During the first ~3s of ?linkNav=partner-login_header, the blurred shell already
+        # contains "Agent Bal" before the login modal mounts; allow it only after settle/OTP.
+        return allow_agent_bal and "agent bal" in body
     except PlaywrightError:
         return False
 
@@ -797,8 +1096,25 @@ _FARE_FAMILY_BY_PRODUCT = {
 
 def _select_widget_airport(page: Any, container_sel: str, airport_code: str) -> None:
     """Open an IndiGo booking widget airport field, type IATA code cleanly, and click match."""
+    from playwright.sync_api import Error as PlaywrightError
+
     _dismiss_search_overlays(page)
-    _click_control(page.locator(container_sel).first)
+    field_loc = page.locator(container_sel).first
+    try:
+        _click_control(field_loc)
+    except PlaywrightError:
+        body_low = (page.inner_text("body") or "").lower()
+        if settings.indigo_search_requires_login and (
+            "partner login" in body_low
+            or page.locator("input[name='userId']:visible, input[type='password']:visible").count()
+            > 0
+        ):
+            raise PortalSessionExpiredError(
+                "The IndiGo search account (secondary agent ID) session expired on access.goindigo.in. "
+                "Verify OTP on Suppliers to reconnect it."
+            )
+        _dismiss_search_overlays(page)
+        _click_control(field_loc)
 
     inp = page.locator(f"{container_sel} input").first
     _fill_field(inp, airport_code)
@@ -816,17 +1132,26 @@ def _select_widget_airport(page: Any, container_sel: str, airport_code: str) -> 
 
 def _select_widget_date(page: Any, travel_date: date) -> None:
     """Open IndiGo departure date picker and select `travel_date` across retail or partner DOM."""
+    from playwright.sync_api import Error as PlaywrightError
+
     target_iso = travel_date.isoformat()
     month_year = travel_date.strftime("%B %Y")
     day_num = str(travel_date.day)
     day_exact_re = re.compile(rf"^\s*{day_num}\s*$")
 
-    page.locator(".search-widget-form-body__departure").first.click(timeout=10000)
+    if page.locator(".search-widget-form-body__departure .rdrMonth:visible").count() == 0:
+        _click_control(page.locator(".search-widget-form-body__departure").first)
+    try:
+        page.locator(
+            f".search-widget-form-body__departure .rdrMonth:visible, [data-date='{target_iso}']:visible"
+        ).first.wait_for(state="visible", timeout=10000)
+    except PlaywrightError:
+        page.wait_for_timeout(450)
 
     for _ in range(14):
         by_attr = page.locator(f"[data-date='{target_iso}']:visible")
         if by_attr.count() > 0:
-            by_attr.first.click(timeout=10000)
+            _click_control(by_attr.first)
             return
 
         months = page.locator(".search-widget-form-body__departure .rdrMonth")
@@ -844,7 +1169,7 @@ def _select_widget_date(page: Any, travel_date: date) -> None:
                     "button.rdrDay:not(.rdrDayPassive):not(.rdrDayDisabled)"
                 ).filter(has_text=day_exact_re)
             if day_btn.count() > 0:
-                day_btn.first.click(timeout=10000)
+                _click_control(day_btn.first)
                 return
 
         next_btn = page.locator(
@@ -854,7 +1179,7 @@ def _select_widget_date(page: Any, travel_date: date) -> None:
         if next_btn.count() == 0:
             break
         previous_titles = months.locator(".rdrMonthName").all_text_contents()
-        next_btn.first.click(timeout=10000)
+        _click_control(next_btn.first)
         page.wait_for_function(
             """({selector, previous}) => {
                 const current = Array.from(document.querySelectorAll(selector))
@@ -944,16 +1269,35 @@ SEARCH_SAMPLE_DIR = PROFILE_ROOT / "search_samples"
 _MAX_SEARCH_SAMPLES = 40
 
 
-def _ensure_search_account_signed_in(page: Any, session_data: str | None) -> None:
+def _has_non_anonymous_token(page: Any, token_info: dict[str, Any] | None = None) -> bool:
+    """Return True if IndiGo token/validate or localStorage holds a non-anonymous user session."""
+    if token_info:
+        role_code = str(token_info.get("roleCode") or "").strip().lower()
+        role_name = str(token_info.get("roleName") or "").strip().lower()
+        if role_code and role_code != "wwwa" and role_name != "anonymous":
+            return True
+    try:
+        raw_ctx = page.evaluate("() => localStorage.getItem('bw_cntxt_val')")
+    except Exception:  # noqa: BLE001
+        return False
+    if isinstance(raw_ctx, str) and raw_ctx.strip():
+        lowered = raw_ctx.lower()
+        return '"rolecode":"wwwa"' not in lowered and '"rolename":"anonymous"' not in lowered
+    return False
+
+
+def _ensure_search_account_signed_in(
+    page: Any, session_data: str | None, *, token_info: dict[str, Any] | None = None
+) -> None:
     """Refuse to search logged-out: corporate/agent fares only show to the signed-in agent."""
-    if _is_portal_authenticated(page):
+    if _is_portal_authenticated(page) or _has_non_anonymous_token(page, token_info):
         return
     if session_data:
         _restore_session_storage(page, session_data)
         page.reload(wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(2500)
         _assert_page_not_blocked(page)
-        if _is_portal_authenticated(page):
+        if _is_portal_authenticated(page) or _has_non_anonymous_token(page, token_info):
             return
     raise PortalSessionExpiredError(
         "The IndiGo search account (secondary agent ID) is signed out, so corporate fares "
@@ -1023,9 +1367,9 @@ def _parse_flight_search_json(
 ) -> list[FlightOffer]:
     """Normalize observed IndiGo search response fields without inventing missing values."""
     data = payload.get("data")
-    if not isinstance(data, dict) or not isinstance(data.get("trips"), list):
+    trips = data.get("trips") if isinstance(data, dict) else None
+    if type(trips) is not list:
         raise ValueError("IndiGo returned an incomplete fare-search response (missing data.trips).")
-    trips = data["trips"]
     offers: list[FlightOffer] = []
     req_orig = origin.upper()
     req_dest = destination.upper()
@@ -1111,7 +1455,7 @@ def _parse_flight_search_json(
                     rejected_incomplete += 1
                     continue
                 pc = str(fare.get("productClass") or "").strip().upper()
-                raw_fc = str(fare.get("FareClass") or "").strip()
+                raw_fc = str(fare.get("FareClass") or fare.get("fareClass") or "").strip()
                 low_fc = raw_fc.lower()
                 if "business" in low_fc or "stretch" in low_fc:
                     mapped_cabin = "Business"
@@ -1119,8 +1463,18 @@ def _parse_flight_search_json(
                     mapped_cabin = "Economy"
                 else:
                     mapped_cabin = "Unknown"
+                pax_fares = fare.get("paxFares")
+                pax_disc = (
+                    pax_fares[0].get("passengerDiscountCode") or pax_fares[0].get("fareDiscountCode")
+                    if isinstance(pax_fares, list) and pax_fares and isinstance(pax_fares[0], dict)
+                    else ""
+                )
                 special_code = str(
-                    fare.get("specialFareCode") or fare.get("paxDiscountCode") or ""
+                    fare.get("specialFareCode")
+                    or fare.get("paxDiscountCode")
+                    or fare.get("promoCode")
+                    or pax_disc
+                    or ""
                 ).strip()
                 is_corp = bool(special_code) or bool(
                     corporate_code and pc in ("O", "CORP", "SME")
@@ -1175,6 +1529,407 @@ def _parse_flight_search_json(
     return offers
 
 
+def _extract_storage_map(page: Any) -> dict[str, str]:
+    """Read localStorage and sessionStorage string pairs cleanly for token correlation."""
+    try:
+        raw = page.evaluate(
+            """() => {
+                const out = {};
+                for (const storeName of ['localStorage', 'sessionStorage']) {
+                    const st = window[storeName];
+                    if (!st) continue;
+                    for (let i = 0; i < st.length; i++) {
+                        const k = st.key(i);
+                        if (k) out[`${storeName}:${k}`] = String(st.getItem(k) || '');
+                    }
+                }
+                return out;
+            }"""
+        )
+        return raw if isinstance(raw, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _find_token_in_blob(blob: str) -> str | None:
+    """Extract a bearer/JWT/token field from a storage JSON string if present."""
+    stripped = (blob or "").strip()
+    if not stripped:
+        return None
+    if stripped.lower().startswith("bearer "):
+        return stripped
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            for key in ("accessToken", "access_token", "token", "idToken", "authToken", "jwt"):
+                val = parsed.get(key)
+                if isinstance(val, str) and len(val) > 20:
+                    return val
+            nested = parsed.get("data")
+            if isinstance(nested, dict):
+                for key in ("accessToken", "access_token", "token"):
+                    val = nested.get(key)
+                    if isinstance(val, str) and len(val) > 20:
+                        return val
+    return None
+
+
+def _correlate_auth_sources(storage_map: dict[str, str], headers: dict[str, str]) -> list[str]:
+    """Record which storage keys contain non-empty auth tokens seen in outgoing headers."""
+    sources: list[str] = []
+    auth_val = next((v for k, v in headers.items() if k.lower() == "authorization"), "")
+    token_part = auth_val[7:].strip() if auth_val.lower().startswith("bearer ") else auth_val.strip()
+    if token_part:
+        for store_key, blob in storage_map.items():
+            if token_part in blob:
+                sources.append(f"{store_key}::bearer" if auth_val.lower().startswith("bearer ") else store_key)
+                break
+    return sources
+
+
+def _mutate_search_payload_node(
+    node: Any,
+    *,
+    origin: str,
+    destination: str,
+    travel_date: date,
+    passenger_count: int,
+    corporate_code: str | None,
+) -> None:
+    """Recursively parameterize a captured SkyPlus/Partner JSON search request body."""
+    iso_date = travel_date.isoformat()
+    corp_upper = corporate_code.strip().upper() if corporate_code else ""
+    if isinstance(node, list):
+        for item in node:
+            _mutate_search_payload_node(
+                item,
+                origin=origin,
+                destination=destination,
+                travel_date=travel_date,
+                passenger_count=passenger_count,
+                corporate_code=corporate_code,
+            )
+        return
+    if not isinstance(node, dict):
+        return
+
+    for key in list(node.keys()):
+        low = key.lower()
+        val = node[key]
+        if key == "criteria" and isinstance(val, list) and val:
+            _mutate_search_payload_node(
+                val[0],
+                origin=origin,
+                destination=destination,
+                travel_date=travel_date,
+                passenger_count=passenger_count,
+                corporate_code=corporate_code,
+            )
+            continue
+        if low in ("originstationcodes", "originairportcodes") and isinstance(val, list):
+            node[key] = [origin]
+        elif low in ("destinationstationcodes", "destinationairportcodes") and isinstance(val, list):
+            node[key] = [destination]
+        elif low in ("origin", "originairportcode", "originstation", "origincode") and isinstance(val, str):
+            node[key] = origin
+        elif low in ("destination", "destinationairportcode", "destinationstation", "destinationcode") and isinstance(
+            val, str
+        ):
+            node[key] = destination
+        elif low in ("begindate", "departuredate", "traveldate", "deptdate") and isinstance(val, str):
+            node[key] = iso_date
+        elif low in ("promocode", "promotioncode"):
+            node[key] = corp_upper
+        elif low == "types" and isinstance(val, list):
+            for pax_entry in val:
+                if isinstance(pax_entry, dict) and str(pax_entry.get("type") or "").upper() in (
+                    "ADT",
+                    "ADULT",
+                    "",
+                ):
+                    pax_entry["count"] = passenger_count
+                    break
+        elif isinstance(val, (dict, list)):
+            _mutate_search_payload_node(
+                val,
+                origin=origin,
+                destination=destination,
+                travel_date=travel_date,
+                passenger_count=passenger_count,
+                corporate_code=corporate_code,
+            )
+
+
+class IndiGoSearchAdapter:
+    """Base adapter building and running `fetchInPage` flight searches without UI clicks."""
+
+    portal_host: str = "access.goindigo.in"
+
+    def build_request(
+        self,
+        page: Any,
+        *,
+        origin: str,
+        destination: str,
+        travel_date: date,
+        corporate_code: str | None,
+        passenger_count: int,
+        template: dict[str, Any],
+        runtime_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Build URL, headers, and parameterized JSON body using live page session auth."""
+        url = str(template.get("url") or "").strip()
+        raw_body = template.get("body")
+        if not url or not is_whitelisted_indigo_search_url(url) or not isinstance(raw_body, dict):
+            return None
+
+        headers: dict[str, str] = {"content-type": "application/json", "accept": "application/json"}
+        missing_required: set[str] = set()
+        for source_map in (template.get("headers") or {}, runtime_headers or {}):
+            if not isinstance(source_map, dict):
+                continue
+            for k, v in source_map.items():
+                key_str = str(k)
+                key_low = key_str.lower()
+                val_str = str(v or "")
+                if key_low in _FORBIDDEN_FETCH_HEADERS:
+                    continue
+                if val_str == "<redacted>":
+                    missing_required.add(key_low)
+                    continue
+                if val_str:
+                    headers[key_str] = val_str
+                    missing_required.discard(key_low)
+
+        if not any(k.lower() == "authorization" for k in headers):
+            storage_map = _extract_storage_map(page)
+            resolved_auth: str | None = None
+            for src in template.get("auth_sources") or []:
+                store_key, _, mode = str(src).partition("::")
+                blob = storage_map.get(store_key) or ""
+                found = _find_token_in_blob(blob)
+                if found:
+                    resolved_auth = (
+                        found
+                        if found.lower().startswith("bearer ") or mode != "bearer"
+                        else f"Bearer {found}"
+                    )
+                    break
+            if not resolved_auth:
+                for store_key, blob in storage_map.items():
+                    if any(tok in store_key.lower() for tok in ("bw_cntxt", "token", "auth", "user")):
+                        found = _find_token_in_blob(blob)
+                        if found:
+                            resolved_auth = (
+                                found if found.lower().startswith("bearer ") else f"Bearer {found}"
+                            )
+                            break
+            if resolved_auth:
+                headers["authorization"] = resolved_auth
+                missing_required.discard("authorization")
+
+        # Never fire fetchInPage if a required gateway header (e.g. User_key) is still redacted.
+        present_lower = {k.lower() for k in headers}
+        if any(req_key not in present_lower for req_key in missing_required):
+            return None
+
+        payload = copy.deepcopy(raw_body)
+        _mutate_search_payload_node(
+            payload,
+            origin=origin.upper(),
+            destination=destination.upper(),
+            travel_date=travel_date,
+            passenger_count=passenger_count,
+            corporate_code=corporate_code,
+        )
+        return {
+            "url": url,
+            "method": str(template.get("method") or "POST").upper(),
+            "headers": headers,
+            "body": payload,
+        }
+
+    def search_in_page(
+        self,
+        page: Any,
+        *,
+        origin: str,
+        destination: str,
+        travel_date: date,
+        corporate_code: str | None,
+        passenger_count: int,
+        template: dict[str, Any],
+        runtime_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Execute JSON search inside the authenticated browser tab (`fetchInPage`)."""
+        req = self.build_request(
+            page,
+            origin=origin,
+            destination=destination,
+            travel_date=travel_date,
+            corporate_code=corporate_code,
+            passenger_count=passenger_count,
+            template=template,
+            runtime_headers=runtime_headers,
+        )
+        if req is None:
+            return None
+
+        result = page.evaluate(
+            """async ({ url, method, headers, body }) => {
+                const resp = await fetch(url, {
+                    method,
+                    headers,
+                    body: method === 'GET' ? undefined : JSON.stringify(body),
+                    credentials: 'include',
+                });
+                const text = await resp.text();
+                return {
+                    status: resp.status,
+                    contentType: resp.headers.get('content-type') || '',
+                    text,
+                };
+            }""",
+            req,
+        )
+        if not isinstance(result, dict):
+            return None
+        status = int(result.get("status") or 0)
+        text = str(result.get("text") or "")
+
+        if status in (403, 429) or detect_indigo_block_reason(status_code=status, body_text=text):
+            raise indigo_guard.trip_block(status_code=status, body_text=text)
+        if status == 401:
+            _LIVE_RUNTIME_HEADERS.pop(self.portal_host, None)
+            raise PortalSessionExpiredError(
+                f"IndiGo session expired (HTTP 401 from {req['url']}). Re-verify OTP on Suppliers."
+            )
+        if status != 200:
+            logger.info(
+                "IndiGo fetchInPage returned HTTP %s on %s; falling back to UI capture.",
+                status,
+                req["url"],
+            )
+            return None
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            return None
+        if isinstance(payload, dict) and isinstance((payload.get("data") or {}).get("trips"), list):
+            return payload
+        return None
+
+
+class AccessPartnerSearchAdapter(IndiGoSearchAdapter):
+    portal_host = "access.goindigo.in"
+
+
+class RetailSkyPlusSearchAdapter(IndiGoSearchAdapter):
+    portal_host = "www.goindigo.in"
+
+
+def get_search_adapter(portal_url: str | None = None) -> IndiGoSearchAdapter:
+    host = (urlsplit(portal_url or settings.indigo_search_url).netloc or "").lower()
+    if "access.goindigo.in" in host:
+        return AccessPartnerSearchAdapter()
+    return RetailSkyPlusSearchAdapter()
+
+
+def _capture_search_template_from_page(
+    page: Any,
+    *,
+    portal_host: str,
+    captured_req: dict[str, Any] | None,
+    response_status: int,
+) -> None:
+    """Save live runtime headers in memory and sanitized request template on guard/disk."""
+    js_reqs: list[dict[str, Any]] = []
+    try:
+        raw_js = page.evaluate("() => window.__twCapturedSearchReqs || []")
+        if isinstance(raw_js, list):
+            js_reqs = [item for item in raw_js if isinstance(item, dict)]
+    except Exception:  # noqa: BLE001
+        js_reqs = []
+
+    source = js_reqs[-1] if js_reqs else captured_req
+    if not source or not source.get("url"):
+        return
+
+    raw_headers = {
+        str(k): str(v)
+        for k, v in (source.get("headers") or {}).items()
+        if str(k).lower() not in _FORBIDDEN_FETCH_HEADERS
+    }
+    if not raw_headers and captured_req and isinstance(captured_req.get("headers"), dict):
+        raw_headers = {
+            str(k): str(v)
+            for k, v in captured_req["headers"].items()
+            if str(k).lower() not in _FORBIDDEN_FETCH_HEADERS
+        }
+
+    _LIVE_RUNTIME_HEADERS[portal_host] = raw_headers
+    storage_map = _extract_storage_map(page)
+    auth_sources = _correlate_auth_sources(storage_map, raw_headers)
+    indigo_guard.record_search_template(
+        portal_host,
+        {
+            "url": str(source["url"]),
+            "method": str(source.get("method") or "POST").upper(),
+            "headers": raw_headers,
+            "auth_sources": auth_sources,
+            "body": source.get("body"),
+            "response_status": response_status,
+        },
+    )
+
+
+def _finalize_search_offers(
+    search_payload: dict[str, Any],
+    *,
+    req_orig: str,
+    req_dest: str,
+    travel_date: date,
+    cabin: str,
+    corporate_code: str | None,
+    flight_number: str | None,
+    passenger_count: int,
+    promo_applied: bool,
+) -> list[FlightOffer]:
+    target_iso = travel_date.isoformat()
+    offers = _parse_flight_search_json(
+        search_payload,
+        origin=req_orig,
+        destination=req_dest,
+        travel_date=travel_date,
+        cabin=cabin,
+        corporate_code=corporate_code,
+        flight_number=flight_number,
+        passenger_count=passenger_count,
+    )
+    if corporate_code and promo_applied:
+        applied_code = corporate_code.strip().upper()
+        for offer in offers:
+            offer.is_corporate = True
+            offer.corporate_code = applied_code
+    _save_search_sample(
+        search_payload,
+        origin=req_orig,
+        destination=req_dest,
+        travel_date=travel_date,
+        promo=corporate_code.strip().upper() if promo_applied and corporate_code else None,
+    )
+    if flight_number and not offers:
+        raise RuntimeError(
+            "IndiGo returned availability, but no complete fare matched the exact "
+            f"flight {flight_number} on {req_orig}->{req_dest} for {target_iso}."
+        )
+    indigo_guard.circuit_breaker.record_success()
+    return offers
+
+
 class IndigoConnector(BaseAirlineConnector):
     """IndiGo (6E) connector supporting isolated main_pnr and search_pricing accounts."""
 
@@ -1182,37 +1937,52 @@ class IndigoConnector(BaseAirlineConnector):
     display_name = "IndiGo (6E)"
 
     def start_login(
-        self, *, account_role: str, login_id: str, password: str
+        self,
+        *,
+        account_role: str,
+        login_id: str,
+        password: str,
+        tenant_id: str = "default_agency",
+        proxy_url: str | None = None,
     ) -> tuple[str, str | None, str | None]:
         """Open IndiGo partner portal and submit credentials to trigger OTP."""
         if settings.indigo_mode == "fixture":
             return ("awaiting_otp", None, None)
 
         def _do_start(context: Any, page: Any) -> tuple[str, str | None, str | None]:
-            resp = page.goto(settings.indigo_portal_url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(3000)
+            resp = _goto_resilient(page, settings.indigo_portal_url, timeout=30000)
+            _ensure_cold_akamai_settle(context, page)
+            uid_selectors = ["input[name='userId']", "input[placeholder*='User Id' i]"]
+            pwd_selectors = ["input[type='password']", "input[placeholder*='Password' i]"]
+            for step in range(18):
+                page.wait_for_timeout(600)
+                _drain_captured_events(page)
+                _assert_page_not_blocked(page, status_code=resp.status if resp else None)
+                if _page_has_captcha(page):
+                    indigo_guard.set_status("needs_user_action", "IndiGo login triggered a CAPTCHA check.")
+                    return (
+                        "error",
+                        None,
+                        "IndiGo portal presented a CAPTCHA/bot check. Please verify manually in Chrome.",
+                    )
+                if _first_visible(page, uid_selectors) is not None and _first_visible(page, pwd_selectors) is not None:
+                    break
+                # Only treat "Agent Bal" as signed-in after giving the Partner Login modal ~4.2s to mount.
+                if _is_portal_authenticated(page, allow_agent_bal=step >= 7):
+                    indigo_guard.circuit_breaker.record_success()
+                    indigo_guard.set_status("connected", "Authenticated on IndiGo portal.")
+                    return ("connected", _export_storage_json(context, page), None)
+
             _drain_captured_events(page)
             _assert_page_not_blocked(page, status_code=resp.status if resp else None)
 
-            if _page_has_captcha(page):
-                indigo_guard.set_status("needs_user_action", "IndiGo login triggered a CAPTCHA check.")
-                return (
-                    "error",
-                    None,
-                    "IndiGo portal presented a CAPTCHA/bot check. Please verify manually in Chrome.",
-                )
-
-            if _is_portal_authenticated(page):
+            if _is_portal_authenticated(page, allow_agent_bal=True):
                 indigo_guard.circuit_breaker.record_success()
                 indigo_guard.set_status("connected", "Authenticated on IndiGo portal.")
                 return ("connected", _export_storage_json(context, page), None)
 
-            uid_box = _first_visible(
-                page, ["input[name='userId']", "input[placeholder*='User Id' i]"]
-            )
-            pwd_box = _first_visible(
-                page, ["input[type='password']", "input[placeholder*='Password' i]"]
-            )
+            uid_box = _first_visible(page, uid_selectors)
+            pwd_box = _first_visible(page, pwd_selectors)
             login_btn = _first_visible(
                 page,
                 [
@@ -1231,6 +2001,10 @@ class IndigoConnector(BaseAirlineConnector):
 
             _fill_field(uid_box, login_id)
             _fill_field(pwd_box, password)
+            for _ in range(10):
+                if login_btn.is_enabled():
+                    break
+                page.wait_for_timeout(200)
             _click_control(login_btn)
 
             otp_selectors = [
@@ -1266,10 +2040,12 @@ class IndigoConnector(BaseAirlineConnector):
                     return (
                         "error",
                         None,
-                        "IndiGo showed 'Something went wrong' after Login. Do not retry "
-                        "repeatedly (it can lock the account). Check the same User ID and "
-                        "password by signing in yourself in normal Chrome: if that works, "
-                        "IndiGo is refusing logins from the automated window.",
+                        (
+                            "IndiGo showed 'Something went wrong' after Login. Do not retry "
+                            "repeatedly (it can lock the account). Check the same User ID and "
+                            "password by signing in yourself in normal Chrome: if that works, "
+                            "IndiGo is refusing logins from the automated window."
+                        ),
                     )
                 if any(
                     err in body_low
@@ -1294,11 +2070,15 @@ class IndigoConnector(BaseAirlineConnector):
             indigo_guard.set_status("awaiting_otp", "Waiting for manual OTP entry.")
             return ("awaiting_otp", None, None)
 
-        return indigo_guard.run_guarded(
-            lambda: _get_actor(account_role).run(_do_start, timeout=50.0),
-            priority=RequestPriority.LIVE_USER,
-            apply_pacing=True,
-        )
+        eff_tenant, eff_proxy = _effective_tenant_proxy(tenant_id, proxy_url)
+        with acquire_auth_lock(eff_tenant, account_role):
+            return indigo_guard.run_guarded(
+                lambda: _get_actor(
+                    account_role, tenant_id=eff_tenant, proxy_url=eff_proxy
+                ).run(_do_start, timeout=65.0),
+                priority=RequestPriority.LIVE_USER,
+                apply_pacing=True,
+            )
 
     def verify_login_with_otp(
         self,
@@ -1307,6 +2087,8 @@ class IndigoConnector(BaseAirlineConnector):
         password: str,
         otp_code: str,
         account_role: str = "search_pricing",
+        tenant_id: str = "default_agency",
+        proxy_url: str | None = None,
     ) -> str:
         """Submit caught/entered OTP into the open Playwright session and capture cookies."""
         if settings.indigo_mode == "fixture":
@@ -1358,13 +2140,17 @@ class IndigoConnector(BaseAirlineConnector):
                 ],
             )
             if verify_btn is not None:
+                for _ in range(10):
+                    if verify_btn.is_enabled():
+                        break
+                    page.wait_for_timeout(200)
                 _click_control(verify_btn)
 
-            for _ in range(15):
+            for attempt in range(25):
                 page.wait_for_timeout(800)
                 _drain_captured_events(page)
                 _assert_page_not_blocked(page)
-                if _is_portal_authenticated(page):
+                if _is_portal_authenticated(page, allow_agent_bal=True):
                     page.wait_for_timeout(1200)
                     indigo_guard.circuit_breaker.record_success()
                     indigo_guard.set_status("connected", "Verified via manual OTP.")
@@ -1375,15 +2161,69 @@ class IndigoConnector(BaseAirlineConnector):
                     for bad in ("invalid otp", "incorrect otp", "expired otp", "otp expired")
                 ):
                     raise RuntimeError("IndiGo reported invalid or expired OTP. Please try again.")
+                if attempt == 14 and "partner-login_header" in page.url.lower():
+                    # Refresh cleanly onto access.goindigo.in/ without the login modal query param.
+                    _goto_resilient(page, "https://access.goindigo.in/", timeout=30000)
 
             raise RuntimeError(
                 f"IndiGo login did not complete after OTP submission (current URL: {page.url})."
             )
 
+        eff_tenant, eff_proxy = _effective_tenant_proxy(tenant_id, proxy_url)
+        with acquire_auth_lock(eff_tenant, account_role):
+            return indigo_guard.run_guarded(
+                lambda: _get_actor(
+                    account_role, tenant_id=eff_tenant, proxy_url=eff_proxy
+                ).run(_do_verify, timeout=60.0),
+                priority=RequestPriority.LIVE_USER,
+                apply_pacing=True,
+            )
+
+    def session_keepalive(
+        self,
+        *,
+        account_role: str = "search_pricing",
+        tenant_id: str = "default_agency",
+        proxy_url: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """Lightweight keepalive check on the authenticated browser session when idle."""
+        if settings.indigo_mode == "fixture":
+            return True, None
+        if indigo_guard.circuit_breaker.is_open():
+            return True, None
+
+        def _do_keepalive(context: Any, page: Any) -> tuple[bool, str | None]:
+            target_url = settings.indigo_search_url or "https://access.goindigo.in/"
+            if not page.url or "goindigo.in" not in page.url.lower():
+                _goto_resilient(page, target_url, timeout=25000)
+                page.wait_for_timeout(1500)
+            else:
+                try:
+                    status = int(
+                        page.evaluate(
+                            "async () => (await fetch('/', { credentials: 'include' })).status"
+                        )
+                    )
+                    if status in (403, 429):
+                        raise indigo_guard.trip_block(status_code=status)
+                except CircuitOpenError:
+                    raise
+                except Exception:  # noqa: BLE001
+                    _goto_resilient(page, target_url, timeout=25000)
+                    page.wait_for_timeout(1500)
+
+            _assert_page_not_blocked(page)
+            if _is_portal_authenticated(page, allow_agent_bal=True) or _has_non_anonymous_token(page):
+                return True, _export_storage_json(context, page)
+            return False, None
+
+        eff_tenant, eff_proxy = _effective_tenant_proxy(tenant_id, proxy_url)
         return indigo_guard.run_guarded(
-            lambda: _get_actor(account_role).run(_do_verify, timeout=45.0),
-            priority=RequestPriority.LIVE_USER,
-            apply_pacing=True,
+            lambda: _get_actor(
+                account_role, tenant_id=eff_tenant, proxy_url=eff_proxy
+            ).run(_do_keepalive, timeout=35.0),
+            priority=RequestPriority.BACKGROUND,
+            apply_pacing=False,
         )
 
     def search_flights(
@@ -1398,6 +2238,8 @@ class IndigoConnector(BaseAirlineConnector):
         corporate_code: str | None = None,
         flight_number: str | None = None,
         passenger_count: int = 1,
+        tenant_id: str = "default_agency",
+        proxy_url: str | None = None,
     ) -> list[FlightOffer]:
         if account_role != "search_pricing":
             raise ValueError(
@@ -1464,20 +2306,69 @@ class IndigoConnector(BaseAirlineConnector):
         req_dest = destination.strip().upper()
         target_iso = travel_date.isoformat()
 
-        def _do_search(_context: Any, page: Any) -> list[FlightOffer]:
-            from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+        def _do_search(context: Any, page: Any) -> list[FlightOffer]:
+            token_ready: dict[str, Any] = {"ok": False, "data": None}
 
+            def _track_token(response: Any) -> None:
+                if "token/validate" in response.url.lower() and response.status == 200:
+                    token_ready["ok"] = True
+                    try:
+                        payload = response.json()
+                        if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+                            token_ready["data"] = payload["data"]
+                    except Exception:  # noqa: BLE001
+                        token_ready["data"] = None
+
+            page.on("response", _track_token)
             try:
                 _open_flight_search_page(page)
+                _ensure_cold_akamai_settle(context, page)
+                for step in range(12):
+                    if token_ready["ok"] or (
+                        step >= 3 and _is_portal_authenticated(page, allow_agent_bal=False)
+                    ):
+                        page.wait_for_timeout(300)
+                        break
+                    page.wait_for_timeout(400)
                 _dismiss_search_overlays(page)
                 if settings.indigo_search_requires_login:
-                    _ensure_search_account_signed_in(page, session_data)
+                    _ensure_search_account_signed_in(
+                        page, session_data, token_info=token_ready.get("data")
+                    )
+
+                adapter = get_search_adapter(page.url or settings.indigo_search_url)
+                portal_host = adapter.portal_host
+                template = indigo_guard.get_search_template(portal_host)
+                if template and not indigo_guard.is_diagnostic_capture_enabled():
+                    api_payload = adapter.search_in_page(
+                        page,
+                        origin=req_orig,
+                        destination=req_dest,
+                        travel_date=travel_date,
+                        corporate_code=corporate_code,
+                        passenger_count=passenger_count,
+                        template=template,
+                        runtime_headers=_LIVE_RUNTIME_HEADERS.get(portal_host),
+                    )
+                    if api_payload is not None:
+                        return _finalize_search_offers(
+                            api_payload,
+                            req_orig=req_orig,
+                            req_dest=req_dest,
+                            travel_date=travel_date,
+                            cabin=cabin,
+                            corporate_code=corporate_code,
+                            flight_number=flight_number,
+                            passenger_count=passenger_count,
+                            promo_applied=bool(corporate_code),
+                        )
 
                 _select_widget_airport(page, ".search-widget-form-body__from", req_orig)
                 _select_widget_airport(page, ".search-widget-form-body__to", req_dest)
                 _dismiss_search_overlays(page)
                 _select_widget_date(page, travel_date)
-                _select_passenger_count(page, passenger_count)
+                if passenger_count != 1:
+                    _select_passenger_count(page, passenger_count)
                 promo_applied = _apply_promo_code(page, corporate_code) if corporate_code else False
 
                 _dismiss_search_overlays(page)
@@ -1486,40 +2377,92 @@ class IndigoConnector(BaseAirlineConnector):
                 )
                 if search_btn is None:
                     raise RuntimeError("Could not locate IndiGo flight Search button.")
-                if not search_btn.is_enabled() or search_btn.get_attribute("aria-disabled") == "true":
+                # access.goindigo.in leaves aria-disabled="true" after enabling the button; check DOM disabled & class.
+                is_dom_disabled = bool(
+                    search_btn.evaluate(
+                        "el => !!el.disabled || (el.className || '').toLowerCase().includes('skyplus-button--disabled')"
+                    )
+                )
+                if is_dom_disabled:
                     raise RuntimeError(
                         f"IndiGo Search button stayed disabled for {req_orig}->{req_dest} ({target_iso})."
                     )
+                captured: dict[str, Any] = {}
+
+                def _on_search_response(resp: Any) -> None:
+                    u = resp.url.lower()
+                    if resp.request.method == "OPTIONS":
+                        return
+                    if not any(
+                        token in u for token in ("flight/search", "flightsearch", "availability")
+                    ):
+                        return
+                    if resp.status in (403, 429):
+                        captured["block_status"] = resp.status
+                        return
+                    if resp.status != 200:
+                        captured["http_error"] = resp.status
+                        return
+                    ct = (resp.headers.get("content-type") or "").lower()
+                    if ct and "json" not in ct:
+                        return
+                    try:
+                        data = resp.json()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Skipped non-JSON availability response (%s): %s", u, exc)
+                        return
+                    if isinstance(data, dict) and isinstance((data.get("data") or {}).get("trips"), list):
+                        captured["json"] = data
+                        try:
+                            req_body: Any = resp.request.post_data
+                            if isinstance(req_body, str):
+                                try:
+                                    req_body = json.loads(req_body)
+                                except ValueError:
+                                    pass
+                            captured["req"] = {
+                                "url": resp.request.url,
+                                "method": resp.request.method,
+                                "headers": dict(resp.request.headers or {}),
+                                "body": req_body,
+                            }
+                        except Exception:  # noqa: BLE001
+                            captured["req"] = None
+
+                page.on("response", _on_search_response)
                 try:
-                    with page.expect_response(
-                        lambda response: any(
-                            token in response.url.lower()
-                            for token in ("flight/search", "flightsearch", "availability")
-                        ),
-                        timeout=25000,
-                    ) as response_info:
-                        _click_control(search_btn)
-                except PlaywrightTimeoutError as exc:
-                    _assert_page_not_blocked(page)
+                    # access.goindigo.in keeps aria-disabled="true" after enabling the button visually.
+                    _click_control(search_btn, force=True)
+                    for _ in range(50):
+                        if "block_status" in captured:
+                            _assert_page_not_blocked(page, status_code=captured["block_status"])
+                        if "json" in captured:
+                            break
+                        _assert_page_not_blocked(page)
+                        page.wait_for_timeout(500)
+                finally:
+                    page.remove_listener("response", _on_search_response)
+
+                if "block_status" in captured:
+                    _assert_page_not_blocked(page, status_code=captured["block_status"])
+                if "json" not in captured:
+                    if "http_error" in captured:
+                        raise RuntimeError(
+                            "IndiGo fare-search request failed with HTTP "
+                            f"{captured['http_error']}; no retry or alternate network route was attempted."
+                        )
                     raise RuntimeError(
                         "IndiGo did not return a fare-search response within 25 seconds. "
                         "Confirm the public search widget loaded and try again later."
-                    ) from exc
-
-                search_response = response_info.value
-                _assert_page_not_blocked(page, status_code=search_response.status)
-                if search_response.status != 200:
-                    raise RuntimeError(
-                        "IndiGo fare-search request failed with HTTP "
-                        f"{search_response.status}; no retry or alternate network route was attempted."
                     )
-                try:
-                    search_payload = search_response.json()
-                except Exception as exc:  # noqa: BLE001
-                    _assert_page_not_blocked(page)
-                    raise RuntimeError(
-                        "IndiGo fare-search response was not valid JSON."
-                    ) from exc
+
+                _capture_search_template_from_page(
+                    page,
+                    portal_host=portal_host,
+                    captured_req=captured.get("req"),
+                    response_status=200,
+                )
+                search_payload = captured["json"]
 
                 if _page_has_captcha(page):
                     _assert_page_not_blocked(page)
@@ -1527,46 +2470,37 @@ class IndigoConnector(BaseAirlineConnector):
                         "IndiGo presented a CAPTCHA or human-verification challenge; search stopped."
                     )
 
-                offers = _parse_flight_search_json(
+                return _finalize_search_offers(
                     search_payload,
-                    origin=req_orig,
-                    destination=req_dest,
+                    req_orig=req_orig,
+                    req_dest=req_dest,
                     travel_date=travel_date,
                     cabin=cabin,
                     corporate_code=corporate_code,
                     flight_number=flight_number,
                     passenger_count=passenger_count,
+                    promo_applied=promo_applied,
                 )
-                if corporate_code and promo_applied:
-                    applied_code = corporate_code.strip().upper()
-                    for offer in offers:
-                        offer.is_corporate = True
-                        offer.corporate_code = applied_code
-                _save_search_sample(
-                    search_payload,
-                    origin=req_orig,
-                    destination=req_dest,
-                    travel_date=travel_date,
-                    promo=corporate_code.strip().upper() if promo_applied and corporate_code else None,
-                )
-                if flight_number and not offers:
-                    raise RuntimeError(
-                        "IndiGo returned availability, but no complete fare matched the exact "
-                        f"flight {flight_number} on {req_orig}->{req_dest} for {target_iso}."
-                    )
-                indigo_guard.circuit_breaker.record_success()
-                return offers
             except CircuitOpenError:
                 raise
-            except Exception:
+            except Exception as exc:
                 _assert_page_not_blocked(page)
                 if _page_has_captcha(page):
                     raise RuntimeError(
                         "IndiGo presented a CAPTCHA or human-verification challenge; search stopped."
-                    )
-                raise
+                    ) from exc
+                from playwright.sync_api import Error as PlaywrightError
 
+                try:
+                    raise exc
+                except PlaywrightError as pw_exc:
+                    raise RuntimeError(f"IndiGo flight search failed: {pw_exc}") from pw_exc
+            finally:
+                page.remove_listener("response", _track_token)
+
+        eff_tenant, eff_proxy = _effective_tenant_proxy(tenant_id, proxy_url)
         key = (
+            eff_tenant,
             req_orig,
             req_dest,
             target_iso,
@@ -1583,11 +2517,13 @@ class IndigoConnector(BaseAirlineConnector):
                 _SEARCH_INFLIGHT[key] = future
 
         if not is_owner:
-            return future.result(timeout=70.0)
+            return future.result(timeout=80.0)
 
         try:
             result = indigo_guard.run_guarded(
-                lambda: _get_actor("search_pricing").run(_do_search, timeout=60.0),
+                lambda: _get_actor(
+                    "search_pricing", tenant_id=eff_tenant, proxy_url=eff_proxy
+                ).run(_do_search, timeout=75.0),
                 apply_pacing=True,
             )
         except BaseException as exc:
@@ -1601,10 +2537,24 @@ class IndigoConnector(BaseAirlineConnector):
                 if _SEARCH_INFLIGHT.get(key) is future:
                     del _SEARCH_INFLIGHT[key]
 
-    def fetch_pnrs(self, *, session_data: str | None = None) -> list[PnrRecord]:
-        return self.fetch_pnr_report(session_data=session_data).records
+    def fetch_pnrs(
+        self,
+        *,
+        session_data: str | None = None,
+        tenant_id: str = "default_agency",
+        proxy_url: str | None = None,
+    ) -> list[PnrRecord]:
+        return self.fetch_pnr_report(
+            session_data=session_data, tenant_id=tenant_id, proxy_url=proxy_url
+        ).records
 
-    def fetch_pnr_report(self, *, session_data: str | None = None) -> TransactionReportSummary:
+    def fetch_pnr_report(
+        self,
+        *,
+        session_data: str | None = None,
+        tenant_id: str = "default_agency",
+        proxy_url: str | None = None,
+    ) -> TransactionReportSummary:
         """Download the main account's Transaction Report and summarise current PNR state.
 
         Only the Transaction Report CSV is trusted: it is the one source that carries the
@@ -1654,9 +2604,9 @@ class IndigoConnector(BaseAirlineConnector):
 
         def _do_fetch(_context: Any, page: Any) -> TransactionReportSummary:
             # 1) Agent Portal -> My Report (/transaction-report CSV)
-            page.goto(
+            _goto_resilient(
+                page,
                 "https://6eagentportal.goindigo.in/redirect-to-agency",
-                wait_until="domcontentloaded",
                 timeout=30000,
             )
             page.wait_for_timeout(4500)
@@ -1673,7 +2623,7 @@ class IndigoConnector(BaseAirlineConnector):
                 ],
             )
             if tx_link is not None and "agency login" not in ap_body:
-                tx_link.click()
+                _click_control(tx_link)
                 page.wait_for_timeout(3500)
                 date_range_applied = _apply_report_date_range(page, report_start, report_end)
 
@@ -1687,7 +2637,7 @@ class IndigoConnector(BaseAirlineConnector):
                     ],
                 )
                 if submit_btn is not None:
-                    submit_btn.click()
+                    _click_control(submit_btn)
                     page.wait_for_timeout(2500)
 
                 dl_btn = _first_visible(
@@ -1708,9 +2658,9 @@ class IndigoConnector(BaseAirlineConnector):
                         return summary
 
             # 2) My Bookings -> REPORT export (same CSV format when available)
-            page.goto(
+            _goto_resilient(
+                page,
                 "https://access.goindigo.in/account/my-bookings.html",
-                wait_until="domcontentloaded",
                 timeout=30000,
             )
             _restore_session_storage(page, session_data)
@@ -1745,13 +2695,22 @@ class IndigoConnector(BaseAirlineConnector):
                 "'Import Transaction Report' on the Price Watch page instead."
             )
 
+        eff_tenant, eff_proxy = _effective_tenant_proxy(tenant_id, proxy_url)
         return indigo_guard.run_guarded(
-            lambda: _get_actor("main_pnr").run(_do_fetch, timeout=90.0),
+            lambda: _get_actor(
+                "main_pnr", tenant_id=eff_tenant, proxy_url=eff_proxy
+            ).run(_do_fetch, timeout=90.0),
             apply_pacing=True,
         )
 
     def inspect_manage_booking(
-        self, *, pnr: str, last_name: str, account_role: str = "main_pnr"
+        self,
+        *,
+        pnr: str,
+        last_name: str,
+        account_role: str = "main_pnr",
+        tenant_id: str = "default_agency",
+        proxy_url: str | None = None,
     ) -> dict[str, Any]:
         """Inspect IndiGo Edit-Booking page with in-page Proxy API capture for whitelisted origins."""
         norm_pnr = pnr.strip().upper()
@@ -1815,8 +2774,11 @@ class IndigoConnector(BaseAirlineConnector):
                 "captured_events": indigo_guard.snapshot()["recent_events"],
             }
 
+        eff_tenant, eff_proxy = _effective_tenant_proxy(tenant_id, proxy_url)
         return indigo_guard.run_guarded(
-            lambda: _get_actor(account_role).run(_do_manage, timeout=60.0),
+            lambda: _get_actor(
+                account_role, tenant_id=eff_tenant, proxy_url=eff_proxy
+            ).run(_do_manage, timeout=60.0),
             priority=RequestPriority.LIVE_USER,
             apply_pacing=True,
         )

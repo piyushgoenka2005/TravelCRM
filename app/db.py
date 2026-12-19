@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     portal_fallback_enabled: bool = True
     indigo_mode: str = "live"
     indigo_portal_url: str = "https://access.goindigo.in/?linkNav=partner-login_header"
-    indigo_search_url: str = "https://www.goindigo.in/"
+    indigo_search_url: str = "https://access.goindigo.in/"
     indigo_headless: bool = False
     indigo_background_window: bool = False
     indigo_browser_channel: str = "chrome"
@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     # Background checks: one search every 3-5 minutes, only during office hours (IST).
     indigo_background_min_gap_seconds: int = 180
     indigo_background_max_gap_seconds: int = 300
+    indigo_cold_settle_seconds: int = 13
+    indigo_keepalive_interval_seconds: int = 420
     indigo_office_hours_only: bool = True
     indigo_office_start_hour: int = 9
     indigo_office_end_hour: int = 20
@@ -69,6 +71,12 @@ class Settings(BaseSettings):
     # Estimated IndiGo cost to cancel and rebook one passenger on one journey (INR).
     # Savings are only real after this; set to your corporate fares' actual charge.
     indigo_estimated_rebook_cost_per_pax: float = 3000.0
+    # IndiGo refuses logins from the automated browser on the partner portal, so the main
+    # booking account is not automated by default: reports are downloaded by staff and
+    # picked up from the Downloads folder.
+    indigo_main_account_automation: bool = False
+    indigo_report_inbox_enabled: bool = True
+    indigo_report_inbox_dir: str = ""
 
     cors_origins: list[str] = ["http://localhost:5173"]
 
@@ -155,13 +163,18 @@ class VendorConnection(Base):
 
     id: Mapped[str] = mapped_column(String(24), primary_key=True, default=new_id)
     vendor_code: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    tenant_id: Mapped[str] = mapped_column(String(24), default="default_agency", index=True)
     account_role: Mapped[str] = mapped_column(String(30), nullable=False)  # main_pnr | search_pricing
     login_id: Mapped[str] = mapped_column(String(180), nullable=False)
     encrypted_password: Mapped[str] = mapped_column(Text, nullable=False)
     otp_email_id: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
     encrypted_imap_app_password: Mapped[str | None] = mapped_column(Text)
     encrypted_session_data: Mapped[str | None] = mapped_column(Text)
+    encrypted_proxy_url: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(30), default="awaiting_otp")
+    otp_challenge_id: Mapped[str | None] = mapped_column(String(36))
+    otp_challenge_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_keepalive_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(Text)
     last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
@@ -439,6 +452,11 @@ _SQLITE_MIGRATION_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "vendor_connections": (
         ("encrypted_imap_app_password", "TEXT"),
+        ("tenant_id", "VARCHAR(24) DEFAULT 'default_agency'"),
+        ("encrypted_proxy_url", "TEXT"),
+        ("otp_challenge_id", "VARCHAR(36)"),
+        ("otp_challenge_expires_at", "DATETIME"),
+        ("last_keepalive_at", "DATETIME"),
     ),
     "bookings": (("pax_count", "INTEGER DEFAULT 1"),),
     "price_watches": (
