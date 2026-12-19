@@ -287,6 +287,18 @@ export async function ensureSchema(client) {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    CREATE TABLE IF NOT EXISTS price_watch_snapshots (
+      id TEXT PRIMARY KEY,
+      watch_id TEXT NOT NULL REFERENCES price_watches(id) ON DELETE CASCADE,
+      checked_amount BIGINT NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      raw_fare_meta JSONB,
+      checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pws_watch_checked
+      ON price_watch_snapshots (watch_id, checked_at DESC);
   `);
 }
 

@@ -1,8 +1,20 @@
 import crypto from "node:crypto";
 import { decryptSecret, encryptSecret, getPool, maskProxyUrl } from "./db.mjs";
+import { matchWatchFare } from "./fareMatcher.mjs";
 import { indigoConnector } from "./indigoConnector.mjs";
 import { CircuitOpenError, PortalSessionExpiredError, indigoGuard } from "./indigoGuard.mjs";
 import { ensureSchema, importTransactionReportCsv } from "./importer.mjs";
+
+function formatIstDateOnly(val) {
+  const dt = val instanceof Date ? val : new Date(val);
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  return fmt.format(dt);
+}
 
 const DEFAULT_TENANT = {
   id: "default_agency",
@@ -125,7 +137,46 @@ export async function handleApiRequest(req, res) {
     }
 
     if (method === "GET" && pathname === "/api/v1/alerts") {
-      return sendJson(res, 200, []);
+      const alerts = await withDb(async (c) => {
+        const resAlerts = await c.query(`
+          SELECT *
+          FROM price_watches
+          WHERE status = 'price_dropped'
+            AND depart_at > NOW() + INTERVAL '48 hours'
+            AND current_amount IS NOT NULL
+            AND price_delta > 0
+          ORDER BY last_checked_at DESC NULLS LAST
+          LIMIT 30
+        `);
+        return resAlerts.rows.map((r) => {
+          const oldInr = Math.round(Number(r.booked_amount ?? 0) / 100);
+          const newInr = Math.round(Number(r.current_amount ?? 0) / 100);
+          const diffInr = Math.max(0, oldInr - newInr);
+          const checkedIso =
+            r.last_checked_at instanceof Date
+              ? r.last_checked_at.toISOString()
+              : String(r.last_checked_at || r.updated_at || new Date().toISOString());
+          return {
+            id: `alert-${r.id}`,
+            pnr: r.pnr,
+            passenger_last_name: r.passenger_last_name || r.passenger_name || "",
+            travel_date: formatIstDateOnly(r.depart_at),
+            route: `${r.origin}-${r.destination}`,
+            flight_number: r.flight_number,
+            vendor_code: "indigo",
+            is_corporate: Boolean(r.is_corporate),
+            corporate_code: r.corporate_code,
+            old_fare: oldInr,
+            new_fare: newInr,
+            price_difference: diffInr,
+            net_savings: diffInr,
+            channel: "web",
+            checked_at: checkedIso,
+            sent_at: checkedIso,
+          };
+        });
+      });
+      return sendJson(res, 200, alerts);
     }
 
     if (method === "GET" && pathname === "/api/v1/jobs") {
@@ -540,9 +591,236 @@ export async function handleApiRequest(req, res) {
       return sendJson(res, 200, updated);
     }
 
+    const recheckMatch = pathname.match(/^\/api\/v1\/price-watches\/([^/]+)\/recheck$/);
+    if (method === "POST" && recheckMatch) {
+      const watchId = decodeURIComponent(recheckMatch[1]);
+      const watch = await withDb(async (c) => {
+        const r = await c.query("SELECT * FROM price_watches WHERE id = $1", [watchId]);
+        return r.rows[0] || null;
+      });
+      if (!watch) {
+        return sendJson(res, 404, { detail: "Price watch not found." });
+      }
+
+      const conn = await withDb(async (c) => {
+        const r = await c.query(
+          "SELECT * FROM vendor_connections WHERE account_role = 'search_pricing'"
+        );
+        return r.rows[0] || null;
+      });
+      if (!conn) {
+        return sendJson(res, 409, {
+          detail: "Connect your IndiGo Search Account on Suppliers before running live checks.",
+        });
+      }
+
+      let proxyUrl = conn.encrypted_proxy_url ? decryptSecret(conn.encrypted_proxy_url) : "";
+      let savedSessionJson = conn.encrypted_session_data
+        ? decryptSecret(conn.encrypted_session_data)
+        : null;
+      const travelDate = formatIstDateOnly(watch.depart_at);
+
+      const attemptAutoLogin = async () => {
+        const password = conn.encrypted_password ? decryptSecret(conn.encrypted_password) : "";
+        if (!password) {
+          throw new PortalSessionExpiredError("IndiGo credentials expired. Update on Suppliers.");
+        }
+        const loginRes = await indigoConnector.startLogin({
+          loginId: conn.login_id,
+          password,
+          otpEmail: conn.otp_email_id,
+          proxyUrl,
+          savedSessionJson,
+        });
+        if (loginRes.status === "awaiting_otp") {
+          await withDb((c) =>
+            c.query(
+              `
+              UPDATE vendor_connections
+              SET status = 'awaiting_otp',
+                  otp_challenge_id = $1,
+                  otp_challenge_expires_at = $2,
+                  last_error = 'OTP required to continue live fare check.',
+                  updated_at = NOW()
+              WHERE account_role = 'search_pricing'
+              `,
+              [loginRes.challengeId || null, loginRes.expiresAt || null]
+            )
+          );
+          return { otpRequired: true, loginRes };
+        }
+        const encSess = encryptSecret(loginRes.sessionData);
+        await withDb((c) =>
+          c.query(
+            `
+            UPDATE vendor_connections
+            SET status = 'connected',
+                encrypted_session_data = $1,
+                otp_challenge_id = NULL,
+                otp_challenge_expires_at = NULL,
+                last_verified_at = NOW(),
+                last_error = NULL,
+                updated_at = NOW()
+            WHERE account_role = 'search_pricing'
+            `,
+            [encSess]
+          )
+        );
+        savedSessionJson = loginRes.sessionData;
+        return { otpRequired: false };
+      };
+
+      try {
+        if (conn.status !== "connected") {
+          const authOutcome = await attemptAutoLogin();
+          if (authOutcome.otpRequired) {
+            return sendJson(res, 409, {
+              otp_required: true,
+              account_role: "search_pricing",
+              otp_email_id: conn.otp_email_id,
+              login_id: conn.login_id,
+              challenge_id: authOutcome.loginRes.challengeId ?? null,
+              expires_at: authOutcome.loginRes.expiresAt ?? null,
+              detail: `Enter OTP sent to ${conn.otp_email_id} to continue.`,
+            });
+          }
+        }
+
+        let flights;
+        try {
+          flights = await indigoConnector.searchFlightsDetailed({
+            origin: watch.origin,
+            destination: watch.destination,
+            travelDate,
+            corporateCode: null,
+            passengerCount: 1,
+            useUiClickSearch: true,
+            proxyUrl,
+            savedSessionJson,
+          });
+        } catch (innerErr) {
+          if (innerErr instanceof PortalSessionExpiredError) {
+            const authOutcome = await attemptAutoLogin();
+            if (authOutcome.otpRequired) {
+              return sendJson(res, 409, {
+                otp_required: true,
+                account_role: "search_pricing",
+                otp_email_id: conn.otp_email_id,
+                login_id: conn.login_id,
+                challenge_id: authOutcome.loginRes.challengeId ?? null,
+                expires_at: authOutcome.loginRes.expiresAt ?? null,
+                detail: `Session expired for ${conn.login_id}. Enter OTP sent to ${conn.otp_email_id}.`,
+              });
+            }
+            flights = await indigoConnector.searchFlightsDetailed({
+              origin: watch.origin,
+              destination: watch.destination,
+              travelDate,
+              corporateCode: null,
+              passengerCount: 1,
+              useUiClickSearch: true,
+              proxyUrl,
+              savedSessionJson,
+            });
+          } else {
+            throw innerErr;
+          }
+        }
+
+        const matched = matchWatchFare(flights, watch);
+        const snapId = crypto.randomUUID().slice(0, 12);
+
+        const updated = await withDb(async (c) => {
+          await c.query(
+            `
+            INSERT INTO price_watch_snapshots (id, watch_id, checked_amount, currency, raw_fare_meta)
+            VALUES ($1, $2, $3, $4, $5::jsonb)
+            `,
+            [
+              snapId,
+              watch.id,
+              matched.checkedAmountMinor,
+              watch.currency || "INR",
+              JSON.stringify(matched.fareMeta),
+            ]
+          );
+
+          const resUp = await c.query(
+            `
+            UPDATE price_watches
+            SET current_amount = $2,
+                price_delta = $3,
+                status = CASE WHEN status = 'paused' THEN 'paused' ELSE $4 END,
+                last_checked_at = NOW(),
+                consecutive_failures = 0,
+                failure_code = NULL,
+                failure_reason = NULL,
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING *
+            `,
+            [watch.id, matched.checkedAmountMinor, matched.priceDeltaMinor, matched.nextStatus]
+          );
+          return mapWatchRow(resUp.rows[0]);
+        });
+
+        return sendJson(res, 200, { watch: updated, evaluation: matched.fareMeta });
+      } catch (err) {
+        if (err instanceof CircuitOpenError) {
+          return sendJson(res, 200, {
+            watch: mapWatchRow(watch),
+            error: err.message,
+          });
+        }
+        const msg = err instanceof Error ? err.message : "IndiGo fare check failed.";
+        const nextFailCount = Number(watch.consecutive_failures ?? 0) + 1;
+        const failStatus = nextFailCount >= 3 ? "failing" : watch.status;
+        const updatedFail = await withDb(async (c) => {
+          const r = await c.query(
+            `
+            UPDATE price_watches
+            SET consecutive_failures = $2,
+                failure_code = 'SUPPLIER_ERROR',
+                failure_reason = $3,
+                status = $4,
+                last_checked_at = NOW(),
+                updated_at = NOW()
+            WHERE id = $1
+            RETURNING *
+            `,
+            [watch.id, nextFailCount, msg, failStatus]
+          );
+          return mapWatchRow(r.rows[0]);
+        });
+        return sendJson(res, 200, { watch: updatedFail, error: msg });
+      }
+    }
+
     const snapshotsMatch = pathname.match(/^\/api\/v1\/price-watches\/([^/]+)\/snapshots$/);
     if (method === "GET" && snapshotsMatch) {
-      return sendJson(res, 200, []);
+      const watchId = decodeURIComponent(snapshotsMatch[1]);
+      const snaps = await withDb(async (c) => {
+        const r = await c.query(
+          `
+          SELECT id, watch_id, checked_amount, currency, raw_fare_meta, checked_at
+          FROM price_watch_snapshots
+          WHERE watch_id = $1
+          ORDER BY checked_at DESC
+          LIMIT 50
+          `,
+          [watchId]
+        );
+        return r.rows.map((s) => ({
+          id: s.id,
+          watch_id: s.watch_id,
+          checked_amount: Number(s.checked_amount ?? 0),
+          currency: s.currency || "INR",
+          raw_fare_meta: s.raw_fare_meta || null,
+          checked_at:
+            s.checked_at instanceof Date ? s.checked_at.toISOString() : String(s.checked_at),
+        }));
+      });
+      return sendJson(res, 200, snaps);
     }
 
     const deleteMatch = pathname.match(/^\/api\/v1\/price-watches\/([^/]+)$/);

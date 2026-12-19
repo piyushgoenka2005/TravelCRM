@@ -1329,3 +1329,67 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
 - Neon DB & Verification:
   - Removed `21` tickets departing within `<= 48h` (leaving `34` watches total, `25` `active`, earliest remaining watch `N7816Y CCU->JAI` on `2026-12-22 08:35 IST`).
   - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 4.52s`).
+
+## Iteration 61 — Implement Re-check Now UI search, flight timing matching, and corporate-to-Economy class mapping
+
+### Last update
+
+`2026-12-20 00:33 IST` · Commit: `pending-manual-commit` — `Implement Re-check Now UI flight search, timing matcher, class mapping, and snapshots`
+
+### Expected change and Functioning
+
+- Clicking `Re-check Now` on any Price Watch card opens Chrome on `https://access.goindigo.in/`, fills Origin (`sourceCity`), Destination (`destinationCity`), Departure Date (`departureDate` via `.rdrCalendarWrapper`), clicks `Search`, and captures the live IndiGo flight search JSON response.
+- Matches the exact same flight & departure timing (within ±15 min IST), maps the fare class (`corporate` bookings map to lowest `Economy` class fare; non-corporate bookings map to booked `productClass` with cabin fallback), records a `price_watch_snapshots` row in Neon, updates `price_watches` (`current_amount`, `price_delta`, `status = 'price_dropped'` when lower), and feeds `/api/v1/alerts`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\importer.mjs`:
+  - Added `price_watch_snapshots` Neon table schema inside `ensureSchema`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\fareMatcher.mjs`:
+  - Added `parseDetailedFlightsFromPayload` and `matchWatchFare` to preserve all fare tiers per flight, match the booked flight number + IST departure timing window, apply corporate-to-Economy and booked-class mapping, and produce transparent `raw_fare_meta`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Upgraded `_selectAirportField`, `_selectDepartureDate`, `_runUiSearchAndCapture`, and added `searchFlightsDetailed({ useUiClickSearch: true })` using live verified `access.goindigo.in` search-widget & `react-date-range` calendar selectors.
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - Implemented `POST /api/v1/price-watches/:id/recheck` (with automatic session-expiry re-login + HTTP `409` `otp_required` modal trigger if OTP needed), `GET /api/v1/price-watches/:id/snapshots`, and `GET /api/v1/alerts`.
+- Verification:
+  - `matchWatchFare` assertions passed (timing filter + corporate-to-Economy `R` mapping + non-corporate `BR` Business mapping).
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 4.21s`).
+  - Live API smoke test against Neon confirmed `/api/v1/price-watches/N7816Y_0/snapshots` (`0`), `/api/v1/alerts` (`0`), and `/api/v1/connectors` (`1` connected search account).
+
+## Iteration 62 — Fix desktop From/To input selector hidden popover bug in Re-check Now
+
+### Last update
+
+`2026-12-20 00:57 IST` · Commit: `pending-manual-commit` — `Fix Indigo airport search input selector for desktop viewports`
+
+### Expected change and Functioning
+
+- Prevent `_selectAirportField()` from timing out waiting on `.bw-popover__content input[role='searchbox']` which renders at `0x0` size (hidden mobile searchbox) on 1280px desktop viewports, and type into `[aria-label='sourceCity'] input` / `[aria-label='destinationCity'] input` directly.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Updated `_selectAirportField()` to check `.bw-popover__content` visibility first, prioritize `[aria-label='${ariaName}'] input`, and click/type with `force: true` before selecting the matching airport in `.city-selection__list`.
+- Neon DB: cleared the transient failure counter on `N7816Y_0` caused by this selector timeout.
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 3.48s`).
+
+## Iteration 63 — Fix Search button click blocked by stale aria-disabled="true" and calendar popover
+
+### Last update
+
+`2026-12-20 01:02 IST` · Commit: `pending-manual-commit` — `Handle IndiGo Search button aria-disabled prop and settle date popover before clicking`
+
+### Expected change and Functioning
+
+- Dismiss any leftover date picker popover cleanly after selecting the departure date.
+- Wait for `skyplus-button--disabled` to clear on `Search` and pass `{ force: true }` to `click()` so Playwright does not hang 30s on IndiGo's stale `aria-disabled="true"` attribute.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Closed the `.search-widget-form-body__departure` popover (`Done` / `Escape` + header click) after `_selectDepartureDate`.
+  - Updated `Search` locator to check `:not(.skyplus-button--disabled)` and click with `{ force: true, timeout: 10000 }`.
+- Neon DB: cleared the transient failure on `N7816Y_0`.
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 3.24s`).

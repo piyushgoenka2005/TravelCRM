@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { getEnv } from "./db.mjs";
+import { parseDetailedFlightsFromPayload } from "./fareMatcher.mjs";
 import {
   CircuitOpenError,
   PortalSessionExpiredError,
@@ -882,6 +883,66 @@ class IndiGoConnectorManager {
     proxyUrl = "",
     savedSessionJson = null,
     priority = 0,
+    useUiClickSearch = false,
+  }) {
+    const payload = await this._fetchRawSearchPayload({
+      origin,
+      destination,
+      travelDate,
+      corporateCode,
+      passengerCount,
+      proxyUrl,
+      savedSessionJson,
+      priority,
+      useUiClickSearch,
+    });
+    return parseSearchOffers(payload, {
+      origin,
+      destination,
+      corporateCode,
+      cabin,
+      passengerCount,
+    });
+  }
+
+  async searchFlightsDetailed({
+    origin,
+    destination,
+    travelDate,
+    corporateCode = null,
+    passengerCount = 1,
+    proxyUrl = "",
+    savedSessionJson = null,
+    priority = 0,
+    useUiClickSearch = true,
+  }) {
+    const payload = await this._fetchRawSearchPayload({
+      origin,
+      destination,
+      travelDate,
+      corporateCode,
+      passengerCount,
+      proxyUrl,
+      savedSessionJson,
+      priority,
+      useUiClickSearch,
+    });
+    return parseDetailedFlightsFromPayload(payload, {
+      origin: origin.toUpperCase(),
+      destination: destination.toUpperCase(),
+    });
+  }
+
+  async _fetchRawSearchPayload({
+    origin,
+    destination,
+    travelDate,
+    corporateCode = null,
+    passengerCount = 1,
+    proxyUrl = "",
+    savedSessionJson = null,
+    priority = 0,
+    useUiClickSearch = false,
   }) {
     indigoGuard.circuitBreaker.assertClosed();
     return indigoGuard.rateLimiter.run(
@@ -904,91 +965,181 @@ class IndiGoConnectorManager {
 
         if (!(await isPortalAuthenticated(page))) {
           throw new PortalSessionExpiredError(
-            "IndiGo search session is signed out. Re-verify OTP on Suppliers."
+            "IndiGo search session is signed out. Verify OTP on Suppliers."
           );
         }
 
-        // Priority 1: Direct fetchInPage if complete template & runtime headers (User_key) exist
-        const tpl = loadSearchTemplate(PORTAL_HOST);
-        const storageMap = await extractStorageMap(page);
-        const reqSpec = tpl
-          ? buildFetchInPageRequest(storageMap, tpl, {
-              origin: origin.toUpperCase(),
-              destination: destination.toUpperCase(),
-              travelDate,
-              corporateCode,
-              passengerCount,
-            })
-          : null;
+        if (!useUiClickSearch) {
+          const tpl = loadSearchTemplate(PORTAL_HOST);
+          const storageMap = await extractStorageMap(page);
+          const reqSpec = tpl
+            ? buildFetchInPageRequest(storageMap, tpl, {
+                origin: origin.toUpperCase(),
+                destination: destination.toUpperCase(),
+                travelDate,
+                corporateCode,
+                passengerCount,
+              })
+            : null;
 
-        if (reqSpec) {
-          const result = await page.evaluate(async (spec) => {
-            const resp = await fetch(spec.url, {
-              method: spec.method,
-              headers: spec.headers,
-              body: JSON.stringify(spec.body),
-              credentials: "include",
-            });
-            const text = await resp.text();
-            return { status: resp.status, text };
-          }, reqSpec);
+          if (reqSpec) {
+            const result = await page.evaluate(async (spec) => {
+              const resp = await fetch(spec.url, {
+                method: spec.method,
+                headers: spec.headers,
+                body: JSON.stringify(spec.body),
+                credentials: "include",
+              });
+              const text = await resp.text();
+              return { status: resp.status, text };
+            }, reqSpec);
 
-          if (result.status === 401) {
-            throw new PortalSessionExpiredError(
-              "IndiGo session token expired (401). Verify OTP in Suppliers."
-            );
-          }
-          if (result.status === 403 || result.status === 429) {
-            const mins = indigoGuard.circuitBreaker.trip(
-              `IndiGo returned HTTP ${result.status}`
-            );
-            throw new CircuitOpenError(
-              `IndiGo cooldown active (${mins} min remaining): HTTP ${result.status}`,
-              mins * 60
-            );
-          }
-          if (result.status >= 200 && result.status < 300) {
-            indigoGuard.circuitBreaker.recordSuccess();
-            const parsed = JSON.parse(result.text);
-            return parseSearchOffers(parsed, {
-              origin,
-              destination,
-              corporateCode,
-              cabin,
-              passengerCount,
-            });
+            if (result.status === 401) {
+              throw new PortalSessionExpiredError(
+                "IndiGo session token expired (401). Verify OTP in Suppliers."
+              );
+            }
+            if (result.status === 403 || result.status === 429) {
+              const mins = indigoGuard.circuitBreaker.trip(
+                `IndiGo returned HTTP ${result.status}`
+              );
+              throw new CircuitOpenError(
+                `IndiGo cooldown active (${mins} min remaining): HTTP ${result.status}`,
+                mins * 60
+              );
+            }
+            if (result.status >= 200 && result.status < 300) {
+              indigoGuard.circuitBreaker.recordSuccess();
+              return JSON.parse(result.text);
+            }
           }
         }
 
-        // Fallback: execute clean UI widget search once so response listener captures live User_key
-        const offers = await this._runUiSearchAndCapture(page, {
+        const payload = await this._runUiSearchAndCapture(page, {
           origin: origin.toUpperCase(),
           destination: destination.toUpperCase(),
           travelDate,
-          cabin,
           corporateCode,
-          passengerCount,
         });
         indigoGuard.circuitBreaker.recordSuccess();
-        return offers;
+        return payload;
       },
       { priority, applyPacing: true }
     );
   }
 
-  async _runUiSearchAndCapture(
-    page,
-    { origin, destination, travelDate, cabin, corporateCode, passengerCount }
-  ) {
+  async _selectAirportField(page, { containerSel, ariaName, code }) {
+    const popover = page.locator(`${containerSel} .bw-popover__content`).first();
+    if (!(await popover.isVisible().catch(() => false))) {
+      const trigger = page.locator(`[aria-label='${ariaName}']`).first();
+      await trigger.waitFor({ state: "visible", timeout: 6000 });
+      await trigger.click();
+      await page.waitForTimeout(450);
+    }
+
+    // On desktop (1280px), `[aria-label='sourceCity'] input` is visible while the
+    // `.bw-popover__content input[role='searchbox']` is CSS-sized 0x0 (mobile-only).
+    const input = await firstVisible(
+      page,
+      [
+        `[aria-label='${ariaName}'] input`,
+        `${containerSel} .bw-popover__content input[role='searchbox']`,
+        `${containerSel} input`,
+      ],
+      5000
+    );
+    if (!input) {
+      throw new Error(`Could not locate visible input for ${ariaName}.`);
+    }
+
+    await input.click({ force: true }).catch(() => {});
+    await input.fill("", { force: true }).catch(() => {});
+    await input.pressSequentially(String(code), { delay: randRange(65, 120) });
+    await page.waitForTimeout(900);
+
+    const listContainer = page.locator(`${containerSel} .city-selection__list`).first();
+    await listContainer.waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
+
+    const candidates = [
+      listContainer.locator(`div[role='button']:has-text("${code}"), li:has-text("${code}")`).first(),
+      listContainer.locator(`text=/\\b${code}\\b/`).first(),
+    ];
+    for (const opt of candidates) {
+      if (await opt.isVisible().catch(() => false)) {
+        await opt.click();
+        await page.waitForTimeout(450);
+        return;
+      }
+    }
+    throw new Error(`Could not select airport ${code} in ${ariaName} dropdown.`);
+  }
+
+  async _selectDepartureDate(page, travelDate) {
+    const dt = new Date(`${travelDate}T00:00:00+05:30`);
+    if (Number.isNaN(dt.getTime())) {
+      throw new Error(`Invalid travel date: ${travelDate}`);
+    }
+    const targetMonthName = dt.toLocaleDateString("en-US", {
+      month: "long",
+      year: "numeric",
+      timeZone: "Asia/Kolkata",
+    });
+    const targetDay = String(
+      Number(
+        new Intl.DateTimeFormat("en-GB", {
+          day: "2-digit",
+          timeZone: "Asia/Kolkata",
+        }).format(dt)
+      )
+    );
+
+    const calWrapper = page.locator(".search-widget-form-body__departure .rdrCalendarWrapper").first();
+    if (!(await calWrapper.isVisible().catch(() => false))) {
+      const depTrigger = page.locator("[aria-label='departureDate']").first();
+      await depTrigger.waitFor({ state: "visible", timeout: 5000 });
+      await depTrigger.click();
+      await calWrapper.waitFor({ state: "visible", timeout: 5000 });
+    }
+
+    for (let step = 0; step < 14; step++) {
+      const monthBlock = page
+        .locator(".rdrMonth")
+        .filter({ has: page.locator(".rdrMonthName", { hasText: targetMonthName }) })
+        .first();
+      if (await monthBlock.isVisible().catch(() => false)) {
+        const dayBtn = monthBlock
+          .locator("button.rdrDay:not(.rdrDayPassive):not(.rdrDayDisabled)")
+          .filter({ has: page.locator("span.date", { hasText: new RegExp(`^${targetDay}$`) }) })
+          .first();
+        await dayBtn.waitFor({ state: "visible", timeout: 4000 });
+        await dayBtn.click();
+        await page.waitForTimeout(500);
+        return;
+      }
+      const nextBtn = page.locator("button.rdrNextButton").first();
+      await nextBtn.click();
+      await page.waitForTimeout(250);
+    }
+
+    throw new Error(`Could not navigate IndiGo calendar to ${targetMonthName}.`);
+  }
+
+  async _runUiSearchAndCapture(page, { origin, destination, travelDate, corporateCode }) {
     let capturedJson = null;
     const responsePromise = new Promise((resolve) => {
       const handler = async (resp) => {
         if (!isSearchApiUrl(resp.url())) return;
-        if (resp.status() >= 200 && resp.status() < 300) {
+        const status = resp.status();
+        if (status === 403 || status === 429) {
+          page.off("response", handler);
+          resolve({ blockedStatus: status });
+          return;
+        }
+        if (status >= 200 && status < 300) {
           try {
             capturedJson = await resp.json();
             page.off("response", handler);
-            resolve(capturedJson);
+            resolve({ payload: capturedJson });
           } catch {}
         }
       };
@@ -996,76 +1147,96 @@ class IndiGoConnectorManager {
       setTimeout(() => {
         page.off("response", handler);
         resolve(null);
-      }, 30000);
+      }, 35000);
     });
 
+    // Ensure clean home widget view before filling From/To/Date
     await gotoResilient(page, PORTAL_HOME_URL);
     await page.waitForTimeout(1500);
     await assertPageNotBlocked(page);
 
-    const fromBox = await firstVisible(
-      page,
-      ["input[placeholder='From']", "input[placeholder*='Origin' i]", ".search-widget-form-body__from input"],
-      5000
-    );
-    if (!fromBox) {
-      throw new Error("Could not locate IndiGo flight search form (From field).");
-    }
-    await fromBox.click();
-    await fromBox.fill(origin);
-    await page.waitForTimeout(800);
-    const fromOpt = page.locator(`text=/\\b${origin}\\b/`).first();
-    if (await fromOpt.isVisible().catch(() => false)) {
-      await fromOpt.click().catch(() => {});
+    if (!(await isPortalAuthenticated(page))) {
+      throw new PortalSessionExpiredError(
+        "IndiGo search session is signed out. Verify OTP on Suppliers."
+      );
     }
 
-    const toBox = await firstVisible(
-      page,
-      ["input[placeholder='To']", "input[placeholder*='Destination' i]", ".search-widget-form-body__to input"],
-      4000
-    );
-    if (toBox) {
-      await toBox.click();
-      await toBox.fill(destination);
-      await page.waitForTimeout(800);
-      const toOpt = page.locator(`text=/\\b${destination}\\b/`).first();
-      if (await toOpt.isVisible().catch(() => false)) {
-        await toOpt.click().catch(() => {});
-      }
+    await this._selectAirportField(page, {
+      containerSel: ".search-widget-form-body__from",
+      ariaName: "sourceCity",
+      code: origin,
+    });
+    await this._selectAirportField(page, {
+      containerSel: ".search-widget-form-body__to",
+      ariaName: "destinationCity",
+      code: destination,
+    });
+    await this._selectDepartureDate(page, travelDate);
+
+    // Close calendar/popover if still open so Search button state & clickability settle cleanly.
+    const doneBtn = page
+      .locator(".search-widget-form-body__departure button:has-text('Done')")
+      .first();
+    if (await doneBtn.isVisible().catch(() => false)) {
+      await doneBtn.click().catch(() => {});
+    } else if (
+      await page
+        .locator(".search-widget-form-body__departure .bw-popover__content")
+        .first()
+        .isVisible()
+        .catch(() => false)
+    ) {
+      await page.keyboard.press("Escape").catch(() => {});
+      await page.locator(".search-widget-form-top").first().click({ force: true }).catch(() => {});
     }
+    await page.waitForTimeout(450);
 
     if (corporateCode) {
-      const promoBox = await firstVisible(
-        page,
-        ["input[placeholder*='Promo' i]", "input[placeholder*='Corporate' i]"],
-        1500
-      );
-      if (promoBox) {
-        await promoBox.fill(corporateCode);
+      const promoToggle = page.locator("button:has-text('ADD PROMOCODE')").first();
+      if (await promoToggle.isVisible().catch(() => false)) {
+        await promoToggle.click().catch(() => {});
+        await page.waitForTimeout(400);
+      }
+      const promoInput = page
+        .locator("input[placeholder*='Promo' i], input[placeholder*='Code' i]")
+        .first();
+      if (await promoInput.isVisible().catch(() => false)) {
+        await humanType(promoInput, corporateCode);
       }
     }
 
+    // IndiGo removes `skyplus-button--disabled` when ready while often keeping `aria-disabled="true"`
+    // on the React button element, which causes Playwright's strict click() to wait 30s.
     const searchBtn = await firstVisible(
       page,
-      ["button:has-text('Search Flight')", "button:has-text('Search')", "button[type='submit']"],
-      4000
+      [
+        ".search-widget-form-bottom button:has-text('Search'):not(.skyplus-button--disabled)",
+        "button:has-text('Search Flight'):not(.skyplus-button--disabled)",
+        ".search-widget-form-bottom button:has-text('Search')",
+        "button:has-text('Search')",
+      ],
+      5000
     );
     if (!searchBtn) {
-      throw new Error(`Could not click Search Flight on ${PORTAL_HOME_URL}.`);
+      throw new Error(`Could not locate active Search button on ${PORTAL_HOME_URL}.`);
     }
-    await searchBtn.click();
+    await searchBtn.scrollIntoViewIfNeeded().catch(() => {});
+    await searchBtn.click({ force: true, timeout: 10000 });
 
-    await responsePromise;
+    const outcome = await responsePromise;
+    if (outcome?.blockedStatus) {
+      const mins = indigoGuard.circuitBreaker.trip(
+        `IndiGo returned HTTP ${outcome.blockedStatus}`
+      );
+      throw new CircuitOpenError(
+        `IndiGo cooldown active (${mins} min remaining): HTTP ${outcome.blockedStatus}`,
+        mins * 60
+      );
+    }
     if (!capturedJson) {
       throw new Error("Timed out waiting for IndiGo flight search API response.");
     }
-    return parseSearchOffers(capturedJson, {
-      origin,
-      destination,
-      corporateCode,
-      cabin,
-      passengerCount,
-    });
+    return capturedJson;
   }
 }
 
