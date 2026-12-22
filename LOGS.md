@@ -1393,3 +1393,199 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
 - Neon DB: cleared the transient failure on `N7816Y_0`.
 - Verification:
   - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 3.24s`).
+
+## Iteration 64 — Parse IndiGo Partner API passengerFares array and totalFareAmount cleanly
+
+### Last update
+
+`2026-12-20 12:24 IST` · Commit: `pending-manual-commit` — `Fix IndiGo Partner flightsearch JSON parser to read passengerFares and totalFareAmount`
+
+### Expected change and Functioning
+
+- Parse `api-6epartner-prod.goindigo.in/flightsearch/v1/search` journeys cleanly (`journeysAvailable[].passengerFares[]`, `totalFareAmount`, `paxFares[0].fareAmount`, `fareClass`, `isActive !== false`, `designator` + `segKey` flight fallback) so both `Re-check Now` (`matchWatchFare`) and Meta Search (`parseSearchOffers`) extract live fares accurately and update the Price Watch dashboard.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\fareMatcher.mjs`:
+  - Updated `parseDetailedFlightsFromPayload()` to inspect `j.passengerFares` (preferring `totalFareAmount` / `paxFares[0].fareAmount`), filter out `isActive === false` sold-out tiers, read `fareClass` for cabin classification, and extract flight numbers from `segments` or `segKey`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Unified `parseSearchOffers()` to reuse `parseDetailedFlightsFromPayload()` instead of duplicating the old `j.fares` parser.
+- Neon DB: cleared the transient failure counter on `SBUBNM_0`.
+- Verification:
+  - Partner API payload parser & matcher assertions (`HYD→BLR 6E-413` with `passengerFares` + `segKey` + `isActive` filter + corporate-to-Economy mapping) passed.
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 9.03s`).
+
+## Iteration 65 — Fix Partner Login submit selector matching background tab buttons instead of Login
+
+### Last update
+
+`2026-12-20 23:51 IST` · Commit: `pending-manual-commit` — `Target Partner Login button by aria-label instead of background type=submit tabs`
+
+### Expected change and Functioning
+
+- Ensure Playwright clicks the Partner Login modal's `button[aria-label='Login']` (`type="button"`) instead of matching background `6E Fares` / `6E Add-ons` buttons (`type="submit"`).
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Prioritized `button[aria-label='Login']:not(.skyplus-button--disabled)` and `button:has-text('Login'):not(.skyplus-button--disabled)` with `click({ force: true })` ahead of `type='submit'`, and updated `verifyOtp`'s Verify button similarly.
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 11.52s`).
+
+## Iteration 66 — Handle IndiGo "Something went wrong, please try again." stale-cookie/Akamai login error cleanly
+
+### Last update
+
+`2026-12-20 23:56 IST` · Commit: `pending-manual-commit` — `Detect IndiGo transient login errors and retry once after clearing stale session and Akamai cookies`
+
+### Expected change and Functioning
+
+- Prevent 12-hour-old DB cookies from overwriting live Chrome profile cookies during `startLogin`.
+- Detect `"Something went wrong, please try again."` in `_readVisibleLoginError()`, wipe stale localStorage/sessionStorage and Akamai bot cookies (`_resetStalePortalSession`), settle cleanly for fresh Akamai telemetry (`_coldSettleIfNeeded`), and retry login submission once before surfacing the error.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Added `_resetStalePortalSession()`, increased Akamai warm-profile settle wait to `3.5s`, gated `restoreSessionData` to empty-cookie profiles, and added automatic 1-time retry in `startLogin()` when `"Something went wrong"` / `"please try again"` appears.
+  - Extended `_readVisibleLoginError()` regex with `something went wrong|please try again|unable to process`.
+- Neon DB: cleared expired `12:02:26` session cookies on `IND137094` (`status = 'awaiting_otp'`, `encrypted_session_data = NULL`).
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 11.23s`).
+
+## Iteration 67 — Revert startLogin Akamai cookie-clearing retry that broke /session/v1/create CORS
+
+### Last update
+
+`2026-12-21 00:07 IST` · Commit: `pending-manual-commit` — `Revert login cookie-clearing retry while preserving Login button, airport input, Search click, and parser fixes`
+
+### Expected change and Functioning
+
+- Restore the clean Iteration 59 (`99374c6`) `startLogin` and `_coldSettleIfNeeded` flow so Akamai `_abck`/`bm_sz` cookies are never stripped before IndiGo's `POST /session/v1/create` call (which caused Akamai edge rejections lacking `Access-Control-Allow-Origin` and the `"Something went wrong, please try again."` banner).
+- Preserve all verified fixes: `button[aria-label='Login']`, desktop `[aria-label='sourceCity'] input`, `Search` `:not(.skyplus-button--disabled)`, and `passengerFares` parsing.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Removed `_resetStalePortalSession` and the loop that wiped `_abck`/`bm_sz` cookies in `startLogin()`, restoring the clean `8000ms` / `1500ms` settle check while keeping the `profileCookies.length === 0` restore guard and `button[aria-label='Login']` selector.
+- Verification:
+  - Verified live `indigoConnector._ensureBrowser()` startup against `https://access.goindigo.in/?linkNav=partner-login_header`: both `session/v1/agencydetail` (`200`) and `session/v1/create` (`200`, `acao: https://access.goindigo.in`) succeeded cleanly.
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`built in 3.98s`).
+
+## Iteration 68 — Permanent Login Click, Overnight Session Expiry & Restart Architecture Fix
+
+### Last update
+
+`2026-12-21 20:28 IST` · Commit: `pending-manual-commit` — `Fix overnight session injection, blur-before-Login click, search 401 detection, and fetchInPage reuse`
+
+### Expected change and Functioning
+
+- Prevent overnight server restarts from leaving the Partner Login button unclicked or re-injecting expired `savedSessionJson` cookies into fresh logins and re-checks.
+- Detect `401`/`403`/`429`/`4xx` responses during flight search immediately instead of hanging until timeout, and reuse `fetchInPage` (`useUiClickSearch: false`) after the initial search captures `User_key`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - `startLogin()`: clears expired `bw_cntxt_val`, `sessionStart`, and `aj12_lock` keys from `localStorage` without deleting Akamai `_abck`/`bm_sz` cookies; blurs both `User Id` and password inputs with `Tab` after typing; waits for `.popup-modal-with-content button[aria-label='Login'][aria-disabled='false']:not(.skyplus-button--disabled)` instead of force-clicking before validation; verifies an auth network request fires (`1800ms`) with a coordinate `page.mouse.click` / `Enter` fallback; restored `something went wrong|please try again|unable to process` detection in `_readVisibleLoginError(page)`.
+  - `_runUiSearchAndCapture`: fails fast on `401` (`PortalSessionExpiredError`), `403`/`429` (rate/WAF block), and `>= 400` search responses.
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - `attemptAutoLogin()` passes `savedSessionJson: null` so expired overnight DB session cookies are never re-injected during re-authentication.
+  - `POST /api/v1/price-watches/:id/recheck` uses `useUiClickSearch: false` so subsequent checks use direct `fetchInPage` once `User_key` is captured.
+- Neon DB cleanup:
+  - Reset `DBZ9HM_0` and `FBVJHZ_0` (`status = 'active'`, `consecutive_failures = 0`, `failure_code = NULL`, `failure_reason = NULL`, `last_checked_at = NULL`).
+  - Reset `IND137094` (`account_role = 'search_pricing'`) to `status = 'awaiting_otp'`, `encrypted_session_data = NULL`, `last_error = NULL`.
+- Verification:
+  - `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 4.55s`).
+  - Live Chrome check against `https://access.goindigo.in/?linkNav=partner-login_header` confirmed `session/v1/create` HTTP `200`, `Tab` blur enables `.popup-modal-with-content button[aria-label='Login'][aria-disabled='false']:not(.skyplus-button--disabled)` with `disabled: false`, and clean non-zero bounding box.
+
+## Iteration 69 — Remove Akamai-flagged JS init hooks (`STEALTH_CAPTURE_SCRIPT`) & Reset Stale Login Profile
+
+### Last update
+
+`2026-12-22 08:32 IST` · Commit: `pending-manual-commit` — `Remove STEALTH_CAPTURE_SCRIPT fetch/XHR prototype hooks and reset dirty login profile automatically`
+
+### Expected change and Functioning
+
+- Stop Akamai Bot Manager (`akam/13/...`) from flagging `POST /session/v1/create` with `net::ERR_FAILED` / `"Something went wrong, please try again."` during Partner Login submission.
+- Ensure fresh connects, `error`/`awaiting_otp` reconnects, and Akamai-blocked retries cleanly reset `.playwright_profiles/search_pricing` and surface exact origin credential errors (`nsk-server:Credentials:Failed`) separately from Akamai blocks.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Removed unused `STEALTH_CAPTURE_SCRIPT` and `await this.context.addInitScript(STEALTH_CAPTURE_SCRIPT)` from `_ensureBrowser()` (Playwright's native `page.on("response", ...)` already captures search request templates/headers cleanly without mutating `window.fetch`, `XMLHttpRequest.prototype`, or `navigator.webdriver`).
+  - Added `_resetProfileDir()` and clean-profile retry logic inside `startLogin()` so expired/unconnected sessions start with a clean Chrome profile (`8000ms` Akamai settle) and classify `net::ERR_FAILED` separately from HTTP `>= 400` `nsk-server:Credentials:Failed`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - Updated `POST /api/v1/connectors/indigo/connect` so `prevSession` is only passed to `startLogin()` when `existing?.status === "connected"`.
+- Verification:
+  - `node --check server/indigoConnector.mjs`, `node --check server/apiHandler.mjs`, and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 10.80s`).
+  - End-to-end live check calling `indigoConnector.startLogin()` with dummy credentials (`IND000001` / `DummyPass@123`) bypassed Akamai completely in `17s` and reached IndiGo's origin Navitaire server (`RESULT_ERROR: IndiGo rejected credentials (nsk-server:Credentials:Failed). Verify Login ID and Password on Suppliers.`).
+  - Confirmed Neon `vendor_connections` (`IND137094`) is clean at `status: awaiting_otp`, `last_error: null`.
+
+## Iteration 70 — Fix `fetchInPage` Payload Mutation for `originStationCodes` / `destinationStationCodes`
+
+### Last update
+
+`2026-12-22 10:55 IST` · Commit: `pending-manual-commit` — `Mutate originStationCodes/destinationStationCodes arrays in buildFetchInPageRequest for Partner search`
+
+### Expected change and Functioning
+
+- Ensure fast in-page `POST /flightsearch/v1/search` (`fetchInPage`) searches update the target route (`originStationCodes`, `destinationStationCodes`) and date (`beginDate` / `endDate`) for every PNR check after check #1 captures the template, instead of re-querying the first route (`CCU → GAU`) repeatedly.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Updated `mutateSearchPayloadNode()` to rewrite `originStationCodes` (`[origin]`), `destinationStationCodes` (`[destination]`), `originStationCode`, `destinationStationCode`, and `endDate` (alongside existing `origin`, `destination`, `departureDate`, `beginDate`, `promotionCode`, and `ADT` passenger count).
+  - Updated `buildFetchInPageRequest()` (also exported for verification) to clamp multi-leg `payload.criteria` arrays to a single segment before mutating.
+- Neon DB cleanup:
+  - Reset `DBZ9HM_0` (`status = 'active'`, `consecutive_failures = 0`, `failure_code = NULL`, `failure_reason = NULL`); verified `IND137094` remains `connected`.
+- Verification:
+  - `node --check server/indigoConnector.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 20.58s`).
+  - Verified `buildFetchInPageRequest()` against the captured `.playwright_profiles/search_templates/access.goindigo.in.json` template: `CCU → DED` on `2026-12-25` produced `stations: { originStationCodes: ["CCU"], destinationStationCodes: ["DED"] }`, `dates: { beginDate: "2026-12-25" }`, `ADT count: 1`.
+
+## Iteration 71 — Post-Search Home Reset, Browser Close Recovery & Full Run Price Check Endpoints
+
+### Last update
+
+`2026-12-22 11:42 IST` · Commit: `pending-manual-commit` — `Reset Chrome back to PORTAL_HOME_URL after searches, recover cleanly from manual Chrome close, and implement run-async/scheduler/review endpoints`
+
+### Expected change and Functioning
+
+- Prevent Chrome from staying stranded on `/booking/flight-select` ("price page") after a UI search so subsequent `fetchInPage` and UI searches always execute cleanly from `https://access.goindigo.in/`.
+- Allow clicking **Re-check Now** or **Run Price Check** immediately after closing the automated Chrome window without `ProcessSingleton` / dangling-context failures or overwriting live cookies with stale `savedSessionJson` before checking `PORTAL_HOME_URL`.
+- Enable **Run Price Check** (deduplicated async background job across unique route+date buckets with live progress + OTP pause/resume + Cancel), **Run Deduplicated Tick**, and **Confirmed** / **Wrong alert** card review buttons.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - `_ensureBrowser()`: closes stale `this.context` whenever no open tab remains, binds `this.context.on("close", ...)` to clear state when Chrome exits, and adds a `900ms` single retry on `ProcessSingleton` while Windows Chrome releases `SingletonLock`.
+  - `_fetchRawSearchPayload()`: navigates back to `PORTAL_HOME_URL` whenever on `about:blank` or `/booking/` before running `isPortalAuthenticated` or `restoreSessionData`, and verifies `fetchInPage` responses contain a valid `trips` array (`parsed?.status !== false`) before returning (otherwise falling back cleanly to `_runUiSearchAndCapture`).
+  - `_runUiSearchAndCapture()`: navigates back to `PORTAL_HOME_URL` cleanly after capturing search results instead of leaving Chrome stranded on `/booking/flight-select`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\importer.mjs`:
+  - Added idempotent `ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS` statements in `ensureSchema()` for `review_verdict`, `review_note`, and `reviewed_at`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - Extracted shared `attemptAutoLoginForConn`, `fetchFlightsWithAutoRelogin`, `saveMatchedWatchResult`, `saveFailedWatchResult`, and `buildRouteDateBuckets` helpers.
+  - Added `GET /api/v1/jobs`, `GET /api/v1/jobs/:id`, `POST /api/v1/jobs/:id/cancel`, `POST /api/v1/price-watch/run-async`, `POST /api/v1/price-watches/scheduler/tick`, and `POST /api/v1/price-watches/:id/review`.
+- Verification:
+  - `node --check server/indigoConnector.mjs`, `server/apiHandler.mjs`, `server/importer.mjs`, and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 9.25s`).
+  - Smoke-tested `handleApiRequest` against Neon DB: `/api/v1/health` (`200`), `/api/v1/jobs` (`200`), and `/api/v1/price-watches` (`200`, 30 watches, 4 price drops, `review_verdict` column active).
+
+## Iteration 72 — Catch `fetchInPage` `TypeError: Failed to fetch` and Auto-Fallback to UI Search
+
+### Last update
+
+`2026-12-22 11:49 IST` · Commit: `pending-manual-commit` — `Catch in-page fetch errors cleanly, settle PORTAL_HOME_URL networkidle, and fall back to UI search`
+
+### Expected change and Functioning
+
+- Prevent transient `fetchInPage` network/CORS aborts (`TypeError: Failed to fetch`, observed on `P9FZ8S_0` at `11:46:09 IST` right between `N61WXB_0` and `BCSVTW_0` succeeding) from bubbling out of `page.evaluate()` and failing the watch check.
+- Wait for `PORTAL_HOME_URL` `networkidle` settle after navigating back from search results, and on any `fetchError` reload `PORTAL_HOME_URL` cleanly and fall back automatically to `_runUiSearchAndCapture()`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Wrapped `fetch()` inside `page.evaluate()` in `try/catch`, returning `{ status: 0, text: "", fetchError }` on failure.
+  - On `result?.fetchError`, reloads `PORTAL_HOME_URL` (`networkidle` + `1200ms` settle) and falls through to `_runUiSearchAndCapture()`.
+  - Added `waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {})` settle after returning to `PORTAL_HOME_URL`.
+- Neon DB cleanup:
+  - Reset `P9FZ8S_0` (`status = 'active'`, `consecutive_failures = 0`, `failure_code = NULL`, `failure_reason = NULL`, `last_checked_at = NULL`).
+- Verification:
+  - `node --check server/indigoConnector.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 4.42s`).

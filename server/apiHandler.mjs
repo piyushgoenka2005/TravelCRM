@@ -104,9 +104,332 @@ function mapWatchRow(r) {
     consecutive_failures: Number(r.consecutive_failures ?? 0),
     failure_code: r.failure_code,
     failure_reason: r.failure_reason,
+    review_verdict: r.review_verdict ?? null,
+    review_note: r.review_note ?? null,
+    reviewed_at: r.reviewed_at instanceof Date ? r.reviewed_at.toISOString() : (r.reviewed_at ?? null),
     created_at:
       r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
   };
+}
+
+const jobRegistry = new Map();
+
+function serializeJob(job) {
+  return {
+    id: job.id,
+    job_type: job.job_type,
+    trigger: job.trigger,
+    status: job.status,
+    items_total: job.items_total,
+    items_succeeded: job.items_succeeded,
+    items_failed: job.items_failed,
+    route_date_searches: job.route_date_searches,
+    buckets_total: job.buckets_total,
+    buckets_completed: job.buckets_completed,
+    current_step: job.current_step,
+    cancel_requested: Boolean(job.cancel_requested),
+    error_summary: job.error_summary,
+    otp_challenge: job.otp_challenge || null,
+    started_at: job.started_at,
+    finished_at: job.finished_at,
+  };
+}
+
+function recordJob(job) {
+  jobRegistry.set(job.id, job);
+  if (jobRegistry.size > 20) {
+    const oldestKey = jobRegistry.keys().next().value;
+    if (oldestKey) jobRegistry.delete(oldestKey);
+  }
+}
+
+async function getSearchConnection() {
+  return withDb(async (c) => {
+    const r = await c.query(
+      "SELECT * FROM vendor_connections WHERE account_role = 'search_pricing'"
+    );
+    return r.rows[0] || null;
+  });
+}
+
+async function attemptAutoLoginForConn(conn) {
+  const password = conn.encrypted_password ? decryptSecret(conn.encrypted_password) : "";
+  if (!password) {
+    throw new PortalSessionExpiredError("IndiGo credentials expired. Update on Suppliers.");
+  }
+  const proxyUrl = conn.encrypted_proxy_url ? decryptSecret(conn.encrypted_proxy_url) : "";
+  const loginRes = await indigoConnector.startLogin({
+    loginId: conn.login_id,
+    password,
+    otpEmail: conn.otp_email_id,
+    proxyUrl,
+    savedSessionJson: null,
+  });
+  if (loginRes.status === "awaiting_otp") {
+    await withDb((c) =>
+      c.query(
+        `
+        UPDATE vendor_connections
+        SET status = 'awaiting_otp',
+            otp_challenge_id = $1,
+            otp_challenge_expires_at = $2,
+            last_error = 'OTP required to continue live fare check.',
+            updated_at = NOW()
+        WHERE account_role = 'search_pricing'
+        `,
+        [loginRes.challengeId || null, loginRes.expiresAt || null]
+      )
+    );
+    return {
+      otpRequired: true,
+      challenge: {
+        account_role: "search_pricing",
+        otp_email_id: conn.otp_email_id,
+        login_id: conn.login_id,
+        challenge_id: loginRes.challengeId ?? null,
+        expires_at: loginRes.expiresAt ?? null,
+        message: `Enter OTP sent to ${conn.otp_email_id} to continue.`,
+      },
+    };
+  }
+  const encSess = encryptSecret(loginRes.sessionData);
+  await withDb((c) =>
+    c.query(
+      `
+      UPDATE vendor_connections
+      SET status = 'connected',
+          encrypted_session_data = $1,
+          otp_challenge_id = NULL,
+          otp_challenge_expires_at = NULL,
+          last_verified_at = NOW(),
+          last_error = NULL,
+          updated_at = NOW()
+      WHERE account_role = 'search_pricing'
+      `,
+      [encSess]
+    )
+  );
+  conn.status = "connected";
+  conn.encrypted_session_data = encSess;
+  return { otpRequired: false, savedSessionJson: loginRes.sessionData };
+}
+
+async function fetchFlightsWithAutoRelogin({
+  conn,
+  origin,
+  destination,
+  travelDate,
+  corporateCode = null,
+  priority = 0,
+}) {
+  const proxyUrl = conn.encrypted_proxy_url ? decryptSecret(conn.encrypted_proxy_url) : "";
+  let savedSessionJson = conn.encrypted_session_data
+    ? decryptSecret(conn.encrypted_session_data)
+    : null;
+
+  if (conn.status !== "connected") {
+    const auth = await attemptAutoLoginForConn(conn);
+    if (auth.otpRequired) return { otpRequired: true, challenge: auth.challenge, flights: [] };
+    savedSessionJson = auth.savedSessionJson;
+  }
+
+  try {
+    const flights = await indigoConnector.searchFlightsDetailed({
+      origin,
+      destination,
+      travelDate,
+      corporateCode,
+      passengerCount: 1,
+      useUiClickSearch: false,
+      priority,
+      proxyUrl,
+      savedSessionJson,
+    });
+    return { otpRequired: false, flights };
+  } catch (err) {
+    if (err instanceof PortalSessionExpiredError) {
+      const auth = await attemptAutoLoginForConn(conn);
+      if (auth.otpRequired) {
+        return {
+          otpRequired: true,
+          challenge: {
+            ...auth.challenge,
+            message: `Session expired for ${conn.login_id}. Enter OTP sent to ${conn.otp_email_id}.`,
+          },
+          flights: [],
+        };
+      }
+      const flights = await indigoConnector.searchFlightsDetailed({
+        origin,
+        destination,
+        travelDate,
+        corporateCode,
+        passengerCount: 1,
+        useUiClickSearch: false,
+        priority,
+        proxyUrl,
+        savedSessionJson: auth.savedSessionJson,
+      });
+      return { otpRequired: false, flights };
+    }
+    throw err;
+  }
+}
+
+async function saveMatchedWatchResult(watch, matched) {
+  const snapId = crypto.randomUUID().slice(0, 12);
+  return withDb(async (c) => {
+    await c.query(
+      `
+      INSERT INTO price_watch_snapshots (id, watch_id, checked_amount, currency, raw_fare_meta)
+      VALUES ($1, $2, $3, $4, $5::jsonb)
+      `,
+      [
+        snapId,
+        watch.id,
+        matched.checkedAmountMinor,
+        watch.currency || "INR",
+        JSON.stringify(matched.fareMeta),
+      ]
+    );
+    const resUp = await c.query(
+      `
+      UPDATE price_watches
+      SET current_amount = $2,
+          price_delta = $3,
+          status = CASE WHEN status = 'paused' THEN 'paused' ELSE $4 END,
+          last_checked_at = NOW(),
+          consecutive_failures = 0,
+          failure_code = NULL,
+          failure_reason = NULL,
+          updated_at = NOW()
+      WHERE id = $1
+      RETURNING *
+      `,
+      [watch.id, matched.checkedAmountMinor, matched.priceDeltaMinor, matched.nextStatus]
+    );
+    return mapWatchRow(resUp.rows[0]);
+  });
+}
+
+async function saveFailedWatchResult(watch, msg) {
+  const nextFailCount = Number(watch.consecutive_failures ?? 0) + 1;
+  const failStatus = nextFailCount >= 3 ? "failing" : watch.status;
+  return withDb(async (c) => {
+    const r = await c.query(
+      `
+      UPDATE price_watches
+      SET consecutive_failures = $2,
+          failure_code = 'SUPPLIER_ERROR',
+          failure_reason = $3,
+          status = $4,
+          last_checked_at = NOW(),
+          updated_at = NOW()
+      WHERE id = $1
+      RETURNING *
+      `,
+      [watch.id, nextFailCount, msg, failStatus]
+    );
+    return mapWatchRow(r.rows[0]);
+  });
+}
+
+function buildRouteDateBuckets(watches) {
+  const buckets = new Map();
+  for (const w of watches) {
+    const travelDate = formatIstDateOnly(w.depart_at);
+    const key = `${String(w.origin).toUpperCase()}|${String(w.destination).toUpperCase()}|${travelDate}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, {
+        key,
+        origin: String(w.origin).toUpperCase(),
+        destination: String(w.destination).toUpperCase(),
+        travelDate,
+        watches: [],
+      });
+    }
+    buckets.get(key).watches.push(w);
+  }
+  return Array.from(buckets.values());
+}
+
+async function executeDeduplicatedJob(job, conn) {
+  let deferredByBreaker = 0;
+  try {
+    for (const bucket of job._buckets) {
+      if (job._completedBucketKeys.has(bucket.key)) continue;
+      if (job.cancel_requested) {
+        job.status = "cancelled";
+        job.current_step = `Stopped at ${job.buckets_completed}/${job.buckets_total} route+dates.`;
+        job.finished_at = new Date().toISOString();
+        return { deferredByBreaker };
+      }
+
+      job.current_step = `Checking ${bucket.origin}→${bucket.destination} (${bucket.travelDate}) for ${bucket.watches.length} PNR(s)…`;
+      try {
+        const outcome = await fetchFlightsWithAutoRelogin({
+          conn,
+          origin: bucket.origin,
+          destination: bucket.destination,
+          travelDate: bucket.travelDate,
+          corporateCode: null,
+          priority: 1,
+        });
+        if (outcome.otpRequired) {
+          job.status = "awaiting_otp";
+          job.otp_challenge = outcome.challenge;
+          job.current_step = `Paused for OTP on ${bucket.origin}→${bucket.destination}.`;
+          return { deferredByBreaker };
+        }
+        job.route_date_searches += 1;
+        for (const w of bucket.watches) {
+          try {
+            const matched = matchWatchFare(outcome.flights, w);
+            await saveMatchedWatchResult(w, matched);
+            job.items_succeeded += 1;
+          } catch (watchErr) {
+            const wMsg = watchErr instanceof Error ? watchErr.message : "Fare match failed.";
+            await saveFailedWatchResult(w, wMsg);
+            job.items_failed += 1;
+            job.error_summary = wMsg;
+          }
+        }
+        job._completedBucketKeys.add(bucket.key);
+        job.buckets_completed += 1;
+      } catch (bucketErr) {
+        if (bucketErr instanceof CircuitOpenError) {
+          deferredByBreaker += bucket.watches.length;
+          job.error_summary = bucketErr.message;
+          job.current_step = `Paused by cooldown: ${bucketErr.message}`;
+          break;
+        }
+        const bMsg = bucketErr instanceof Error ? bucketErr.message : "Route check failed.";
+        for (const w of bucket.watches) {
+          await saveFailedWatchResult(w, bMsg);
+          job.items_failed += 1;
+        }
+        job.error_summary = bMsg;
+        job._completedBucketKeys.add(bucket.key);
+        job.buckets_completed += 1;
+      }
+    }
+
+    if (job.cancel_requested) {
+      job.status = "cancelled";
+    } else if (job.items_failed > 0 || deferredByBreaker > 0) {
+      job.status = "completed_with_errors";
+    } else {
+      job.status = "completed";
+    }
+    job.current_step = null;
+    job.finished_at = new Date().toISOString();
+    return { deferredByBreaker };
+  } catch (fatalErr) {
+    job.status = "completed_with_errors";
+    job.error_summary = fatalErr instanceof Error ? fatalErr.message : "Price check failed.";
+    job.finished_at = new Date().toISOString();
+    return { deferredByBreaker };
+  }
 }
 
 let schemaReady = false;
@@ -180,7 +503,154 @@ export async function handleApiRequest(req, res) {
     }
 
     if (method === "GET" && pathname === "/api/v1/jobs") {
-      return sendJson(res, 200, []);
+      const list = Array.from(jobRegistry.values()).reverse().map(serializeJob);
+      return sendJson(res, 200, list);
+    }
+
+    const jobCancelMatch = pathname.match(/^\/api\/v1\/jobs\/([^/]+)\/cancel$/);
+    if (method === "POST" && jobCancelMatch) {
+      const job = jobRegistry.get(decodeURIComponent(jobCancelMatch[1]));
+      if (!job) return sendJson(res, 404, { detail: "Job not found." });
+      job.cancel_requested = true;
+      return sendJson(res, 200, serializeJob(job));
+    }
+
+    const jobGetMatch = pathname.match(/^\/api\/v1\/jobs\/([^/]+)$/);
+    if (method === "GET" && jobGetMatch) {
+      const job = jobRegistry.get(decodeURIComponent(jobGetMatch[1]));
+      if (!job) return sendJson(res, 404, { detail: "Job not found." });
+      return sendJson(res, 200, serializeJob(job));
+    }
+
+    if (method === "POST" && pathname === "/api/v1/price-watch/run-async") {
+      const body = await readJsonBody(req);
+      const conn = await getSearchConnection();
+      if (!conn) {
+        return sendJson(res, 409, {
+          detail: "Connect your IndiGo Search Account on Suppliers before running live checks.",
+        });
+      }
+
+      if (body.resume_job_id && jobRegistry.has(String(body.resume_job_id))) {
+        const existingJob = jobRegistry.get(String(body.resume_job_id));
+        existingJob.status = "running";
+        existingJob.otp_challenge = null;
+        existingJob.error_summary = null;
+        existingJob.cancel_requested = false;
+        void executeDeduplicatedJob(existingJob, conn);
+        return sendJson(res, 200, serializeJob(existingJob));
+      }
+
+      const enforceDue = Boolean(body.enforce_due);
+      const eligible = await withDb(async (c) => {
+        await c.query("DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'");
+        const dueClause = enforceDue
+          ? "AND (last_checked_at IS NULL OR last_checked_at <= NOW() - INTERVAL '4 hours')"
+          : "";
+        const r = await c.query(`
+          SELECT *
+          FROM price_watches
+          WHERE service_type = 'flight'
+            AND status IN ('active', 'price_dropped', 'failing')
+            AND depart_at > NOW() + INTERVAL '48 hours'
+            ${dueClause}
+          ORDER BY depart_at ASC
+        `);
+        return r.rows;
+      });
+
+      const buckets = buildRouteDateBuckets(eligible);
+      const job = {
+        id: crypto.randomUUID().slice(0, 12),
+        job_type: "price_watch",
+        trigger: "manual_web",
+        status: buckets.length === 0 ? "completed" : "running",
+        items_total: eligible.length,
+        items_succeeded: 0,
+        items_failed: 0,
+        route_date_searches: 0,
+        buckets_total: buckets.length,
+        buckets_completed: 0,
+        current_step: buckets.length === 0 ? null : `Queued ${buckets.length} route+date search(es)…`,
+        cancel_requested: false,
+        error_summary: null,
+        otp_challenge: null,
+        started_at: new Date().toISOString(),
+        finished_at: buckets.length === 0 ? new Date().toISOString() : null,
+        _buckets: buckets,
+        _completedBucketKeys: new Set(),
+      };
+      recordJob(job);
+      if (buckets.length > 0) {
+        void executeDeduplicatedJob(job, conn);
+      }
+      return sendJson(res, 200, serializeJob(job));
+    }
+
+    if (method === "POST" && pathname === "/api/v1/price-watches/scheduler/tick") {
+      const conn = await getSearchConnection();
+      if (!conn) {
+        return sendJson(res, 409, {
+          detail: "Connect your IndiGo Search Account on Suppliers before running live checks.",
+        });
+      }
+      const enforceDue = urlObj.searchParams.get("enforce_due") === "true";
+      const eligible = await withDb(async (c) => {
+        await c.query("DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'");
+        const dueClause = enforceDue
+          ? "AND (last_checked_at IS NULL OR last_checked_at <= NOW() - INTERVAL '4 hours')"
+          : "";
+        const r = await c.query(`
+          SELECT *
+          FROM price_watches
+          WHERE service_type = 'flight'
+            AND status IN ('active', 'price_dropped', 'failing')
+            AND depart_at > NOW() + INTERVAL '48 hours'
+            ${dueClause}
+          ORDER BY depart_at ASC
+        `);
+        return r.rows;
+      });
+      const buckets = buildRouteDateBuckets(eligible);
+      const job = {
+        id: crypto.randomUUID().slice(0, 12),
+        job_type: "scheduler_tick",
+        trigger: "scheduler_tick",
+        status: buckets.length === 0 ? "completed" : "running",
+        items_total: eligible.length,
+        items_succeeded: 0,
+        items_failed: 0,
+        route_date_searches: 0,
+        buckets_total: buckets.length,
+        buckets_completed: 0,
+        current_step: null,
+        cancel_requested: false,
+        error_summary: null,
+        otp_challenge: null,
+        started_at: new Date().toISOString(),
+        finished_at: buckets.length === 0 ? new Date().toISOString() : null,
+        _buckets: buckets,
+        _completedBucketKeys: new Set(),
+      };
+      recordJob(job);
+      const { deferredByBreaker } =
+        buckets.length > 0 ? await executeDeduplicatedJob(job, conn) : { deferredByBreaker: 0 };
+      if (job.status === "awaiting_otp" && job.otp_challenge) {
+        return sendJson(res, 409, {
+          otp_required: true,
+          ...job.otp_challenge,
+          detail: job.otp_challenge.message,
+        });
+      }
+      return sendJson(res, 200, {
+        job_id: job.id,
+        due_watches: eligible.length,
+        deduplicated_lookups: job.route_date_searches,
+        checked: job.items_succeeded + job.items_failed,
+        succeeded: job.items_succeeded,
+        failed: job.items_failed,
+        deferred_by_breaker: deferredByBreaker,
+      });
     }
 
     if (method === "GET" && pathname === "/api/v1/connectors") {
@@ -236,9 +706,10 @@ export async function handleApiRequest(req, res) {
         );
         return resEx.rows[0] || null;
       });
-      const prevSession = existing?.encrypted_session_data
-        ? decryptSecret(existing.encrypted_session_data)
-        : null;
+      const prevSession =
+        existing?.status === "connected" && existing?.encrypted_session_data
+          ? decryptSecret(existing.encrypted_session_data)
+          : null;
       const connId = existing?.id || crypto.randomUUID().slice(0, 12);
 
       const encPass = encryptSecret(password);
@@ -591,6 +1062,32 @@ export async function handleApiRequest(req, res) {
       return sendJson(res, 200, updated);
     }
 
+    const reviewMatch = pathname.match(/^\/api\/v1\/price-watches\/([^/]+)\/review$/);
+    if (method === "POST" && reviewMatch) {
+      const watchId = decodeURIComponent(reviewMatch[1]);
+      const body = await readJsonBody(req);
+      const verdict =
+        body.verdict === "confirmed" || body.verdict === "wrong_alert" ? body.verdict : null;
+      const note = verdict && body.note ? String(body.note).slice(0, 500) : null;
+      const updated = await withDb(async (c) => {
+        const r = await c.query(
+          `
+          UPDATE price_watches
+          SET review_verdict = $2,
+              review_note = $3,
+              reviewed_at = CASE WHEN $2 IS NULL THEN NULL ELSE NOW() END,
+              updated_at = NOW()
+          WHERE id = $1
+          RETURNING *
+          `,
+          [watchId, verdict, note]
+        );
+        return r.rows[0] ? mapWatchRow(r.rows[0]) : null;
+      });
+      if (!updated) return sendJson(res, 404, { detail: "Price watch not found." });
+      return sendJson(res, 200, updated);
+    }
+
     const recheckMatch = pathname.match(/^\/api\/v1\/price-watches\/([^/]+)\/recheck$/);
     if (method === "POST" && recheckMatch) {
       const watchId = decodeURIComponent(recheckMatch[1]);
@@ -602,168 +1099,34 @@ export async function handleApiRequest(req, res) {
         return sendJson(res, 404, { detail: "Price watch not found." });
       }
 
-      const conn = await withDb(async (c) => {
-        const r = await c.query(
-          "SELECT * FROM vendor_connections WHERE account_role = 'search_pricing'"
-        );
-        return r.rows[0] || null;
-      });
+      const conn = await getSearchConnection();
       if (!conn) {
         return sendJson(res, 409, {
           detail: "Connect your IndiGo Search Account on Suppliers before running live checks.",
         });
       }
 
-      let proxyUrl = conn.encrypted_proxy_url ? decryptSecret(conn.encrypted_proxy_url) : "";
-      let savedSessionJson = conn.encrypted_session_data
-        ? decryptSecret(conn.encrypted_session_data)
-        : null;
       const travelDate = formatIstDateOnly(watch.depart_at);
 
-      const attemptAutoLogin = async () => {
-        const password = conn.encrypted_password ? decryptSecret(conn.encrypted_password) : "";
-        if (!password) {
-          throw new PortalSessionExpiredError("IndiGo credentials expired. Update on Suppliers.");
-        }
-        const loginRes = await indigoConnector.startLogin({
-          loginId: conn.login_id,
-          password,
-          otpEmail: conn.otp_email_id,
-          proxyUrl,
-          savedSessionJson,
-        });
-        if (loginRes.status === "awaiting_otp") {
-          await withDb((c) =>
-            c.query(
-              `
-              UPDATE vendor_connections
-              SET status = 'awaiting_otp',
-                  otp_challenge_id = $1,
-                  otp_challenge_expires_at = $2,
-                  last_error = 'OTP required to continue live fare check.',
-                  updated_at = NOW()
-              WHERE account_role = 'search_pricing'
-              `,
-              [loginRes.challengeId || null, loginRes.expiresAt || null]
-            )
-          );
-          return { otpRequired: true, loginRes };
-        }
-        const encSess = encryptSecret(loginRes.sessionData);
-        await withDb((c) =>
-          c.query(
-            `
-            UPDATE vendor_connections
-            SET status = 'connected',
-                encrypted_session_data = $1,
-                otp_challenge_id = NULL,
-                otp_challenge_expires_at = NULL,
-                last_verified_at = NOW(),
-                last_error = NULL,
-                updated_at = NOW()
-            WHERE account_role = 'search_pricing'
-            `,
-            [encSess]
-          )
-        );
-        savedSessionJson = loginRes.sessionData;
-        return { otpRequired: false };
-      };
-
       try {
-        if (conn.status !== "connected") {
-          const authOutcome = await attemptAutoLogin();
-          if (authOutcome.otpRequired) {
-            return sendJson(res, 409, {
-              otp_required: true,
-              account_role: "search_pricing",
-              otp_email_id: conn.otp_email_id,
-              login_id: conn.login_id,
-              challenge_id: authOutcome.loginRes.challengeId ?? null,
-              expires_at: authOutcome.loginRes.expiresAt ?? null,
-              detail: `Enter OTP sent to ${conn.otp_email_id} to continue.`,
-            });
-          }
-        }
-
-        let flights;
-        try {
-          flights = await indigoConnector.searchFlightsDetailed({
-            origin: watch.origin,
-            destination: watch.destination,
-            travelDate,
-            corporateCode: null,
-            passengerCount: 1,
-            useUiClickSearch: true,
-            proxyUrl,
-            savedSessionJson,
-          });
-        } catch (innerErr) {
-          if (innerErr instanceof PortalSessionExpiredError) {
-            const authOutcome = await attemptAutoLogin();
-            if (authOutcome.otpRequired) {
-              return sendJson(res, 409, {
-                otp_required: true,
-                account_role: "search_pricing",
-                otp_email_id: conn.otp_email_id,
-                login_id: conn.login_id,
-                challenge_id: authOutcome.loginRes.challengeId ?? null,
-                expires_at: authOutcome.loginRes.expiresAt ?? null,
-                detail: `Session expired for ${conn.login_id}. Enter OTP sent to ${conn.otp_email_id}.`,
-              });
-            }
-            flights = await indigoConnector.searchFlightsDetailed({
-              origin: watch.origin,
-              destination: watch.destination,
-              travelDate,
-              corporateCode: null,
-              passengerCount: 1,
-              useUiClickSearch: true,
-              proxyUrl,
-              savedSessionJson,
-            });
-          } else {
-            throw innerErr;
-          }
-        }
-
-        const matched = matchWatchFare(flights, watch);
-        const snapId = crypto.randomUUID().slice(0, 12);
-
-        const updated = await withDb(async (c) => {
-          await c.query(
-            `
-            INSERT INTO price_watch_snapshots (id, watch_id, checked_amount, currency, raw_fare_meta)
-            VALUES ($1, $2, $3, $4, $5::jsonb)
-            `,
-            [
-              snapId,
-              watch.id,
-              matched.checkedAmountMinor,
-              watch.currency || "INR",
-              JSON.stringify(matched.fareMeta),
-            ]
-          );
-
-          const resUp = await c.query(
-            `
-            UPDATE price_watches
-            SET current_amount = $2,
-                price_delta = $3,
-                status = CASE WHEN status = 'paused' THEN 'paused' ELSE $4 END,
-                last_checked_at = NOW(),
-                consecutive_failures = 0,
-                failure_code = NULL,
-                failure_reason = NULL,
-                updated_at = NOW()
-            WHERE id = $1
-            RETURNING *
-            `,
-            [watch.id, matched.checkedAmountMinor, matched.priceDeltaMinor, matched.nextStatus]
-          );
-          return mapWatchRow(resUp.rows[0]);
+        const outcome = await fetchFlightsWithAutoRelogin({
+          conn,
+          origin: watch.origin,
+          destination: watch.destination,
+          travelDate,
+          corporateCode: null,
+          priority: 0,
         });
+        if (outcome.otpRequired) {
+          return sendJson(res, 409, {
+            otp_required: true,
+            ...outcome.challenge,
+            detail: outcome.challenge.message,
+          });
+        }
 
+        const matched = matchWatchFare(outcome.flights, watch);
+        const updated = await saveMatchedWatchResult(watch, matched);
         return sendJson(res, 200, { watch: updated, evaluation: matched.fareMeta });
       } catch (err) {
         if (err instanceof CircuitOpenError) {
@@ -773,25 +1136,7 @@ export async function handleApiRequest(req, res) {
           });
         }
         const msg = err instanceof Error ? err.message : "IndiGo fare check failed.";
-        const nextFailCount = Number(watch.consecutive_failures ?? 0) + 1;
-        const failStatus = nextFailCount >= 3 ? "failing" : watch.status;
-        const updatedFail = await withDb(async (c) => {
-          const r = await c.query(
-            `
-            UPDATE price_watches
-            SET consecutive_failures = $2,
-                failure_code = 'SUPPLIER_ERROR',
-                failure_reason = $3,
-                status = $4,
-                last_checked_at = NOW(),
-                updated_at = NOW()
-            WHERE id = $1
-            RETURNING *
-            `,
-            [watch.id, nextFailCount, msg, failStatus]
-          );
-          return mapWatchRow(r.rows[0]);
-        });
+        const updatedFail = await saveFailedWatchResult(watch, msg);
         return sendJson(res, 200, { watch: updatedFail, error: msg });
       }
     }

@@ -63,87 +63,6 @@ const FORBIDDEN_FETCH_HEADERS = new Set([
   "connection",
 ]);
 
-const STEALTH_CAPTURE_SCRIPT = `
-(() => {
-  try {
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-  } catch {}
-  if (window.__twStealthInstalled) return;
-  window.__twStealthInstalled = true;
-  window.__twCapturedReqs = [];
-  const pushReq = (entry) => {
-    try {
-      window.__twCapturedReqs.push(entry);
-      if (window.__twCapturedReqs.length > 40) {
-        window.__twCapturedReqs.shift();
-      }
-    } catch {}
-  };
-  const isInteresting = (url) => {
-    const low = String(url || '').toLowerCase();
-    return low.includes('goindigo.in') && (
-      low.includes('/flightsearch/') ||
-      low.includes('/search/availability') ||
-      low.includes('lowfare')
-    );
-  };
-  const origFetch = window.fetch;
-  if (origFetch) {
-    window.fetch = new Proxy(origFetch, {
-      apply(target, thisArg, args) {
-        try {
-          const input = args[0];
-          const init = args[1] || {};
-          const url = typeof input === 'string' ? input : (input && input.url) || '';
-          if (isInteresting(url)) {
-            const headers = {};
-            const rawH = init.headers || (input && input.headers);
-            if (rawH && typeof rawH.forEach === 'function') {
-              rawH.forEach((v, k) => { headers[k] = v; });
-            } else if (rawH && typeof rawH === 'object') {
-              Object.assign(headers, rawH);
-            }
-            pushReq({
-              url,
-              method: String(init.method || (input && input.method) || 'POST').toUpperCase(),
-              headers,
-              body: typeof init.body === 'string' ? init.body : null,
-              at: new Date().toISOString(),
-            });
-          }
-        } catch {}
-        return Reflect.apply(target, thisArg, args);
-      }
-    });
-  }
-  const origOpen = XMLHttpRequest.prototype.open;
-  const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-  const origSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function(method, url) {
-    this.__twMeta = { method: String(method || 'GET').toUpperCase(), url: String(url || ''), headers: {} };
-    return origOpen.apply(this, arguments);
-  };
-  XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
-    if (this.__twMeta) this.__twMeta.headers[k] = v;
-    return origSetHeader.apply(this, arguments);
-  };
-  XMLHttpRequest.prototype.send = function(body) {
-    try {
-      if (this.__twMeta && isInteresting(this.__twMeta.url)) {
-        pushReq({
-          url: this.__twMeta.url,
-          method: this.__twMeta.method,
-          headers: this.__twMeta.headers,
-          body: typeof body === 'string' ? body : null,
-          at: new Date().toISOString(),
-        });
-      }
-    } catch {}
-    return origSend.apply(this, arguments);
-  };
-})();
-`;
-
 function randRange(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
@@ -354,8 +273,13 @@ function mutateSearchPayloadNode(node, { origin, destination, travelDate, corpor
 
   if ("origin" in node && typeof node.origin === "string") node.origin = origin;
   if ("destination" in node && typeof node.destination === "string") node.destination = destination;
+  if (Array.isArray(node.originStationCodes)) node.originStationCodes = [origin];
+  if (Array.isArray(node.destinationStationCodes)) node.destinationStationCodes = [destination];
+  if ("originStationCode" in node && typeof node.originStationCode === "string") node.originStationCode = origin;
+  if ("destinationStationCode" in node && typeof node.destinationStationCode === "string") node.destinationStationCode = destination;
   if ("departureDate" in node && typeof node.departureDate === "string") node.departureDate = travelDate;
   if ("beginDate" in node && typeof node.beginDate === "string") node.beginDate = travelDate;
+  if ("endDate" in node && typeof node.endDate === "string") node.endDate = travelDate;
 
   if (Array.isArray(node.types)) {
     for (const t of node.types) {
@@ -378,7 +302,7 @@ function mutateSearchPayloadNode(node, { origin, destination, travelDate, corpor
   }
 }
 
-function buildFetchInPageRequest(pageStorageMap, template, params) {
+export function buildFetchInPageRequest(pageStorageMap, template, params) {
   if (!template?.url || !template?.body || typeof template.body !== "object") return null;
   const runtimeHeaders = indigoGuard.liveRuntimeHeaders.get(PORTAL_HOST) || {};
   const headers = { "content-type": "application/json", accept: "application/json" };
@@ -419,6 +343,9 @@ function buildFetchInPageRequest(pageStorageMap, template, params) {
   }
 
   const payload = structuredClone(template.body);
+  if (Array.isArray(payload.criteria) && payload.criteria.length > 1) {
+    payload.criteria = [payload.criteria[0]];
+  }
   mutateSearchPayloadNode(payload, params);
   return {
     url: template.url,
@@ -429,76 +356,37 @@ function buildFetchInPageRequest(pageStorageMap, template, params) {
 }
 
 function parseSearchOffers(payload, { origin, destination, corporateCode, cabin, passengerCount }) {
-  const trips = payload?.data?.trips;
-  if (!Array.isArray(trips)) return [];
-
-  const offers = [];
-  for (const trip of trips) {
-    const journeys =
-      trip?.journeysAvailable || trip?.journeys || trip?.flights || [];
-    for (const j of journeys) {
-      const segs = Array.isArray(j.segments) ? j.segments : [];
-      const firstSeg = segs[0] || j;
-      const lastSeg = segs[segs.length - 1] || j;
-      const jOrig = String(firstSeg?.designator?.origin || j.origin || origin).toUpperCase();
-      const jDest = String(lastSeg?.designator?.destination || j.destination || destination).toUpperCase();
-      const flightNums = segs
-        .map((s) => {
-          const c = s?.identifier?.carrierCode || "6E";
-          const n = s?.identifier?.identifier || "";
-          return n ? `${c}-${n}` : "";
-        })
-        .filter(Boolean);
-      const flightNumber = flightNums.join(" / ") || String(j.flightNumber || "6E");
-
-      const fares = Array.isArray(j.fares) ? j.fares : j.passengerFares ? [j] : [];
-      let bestTotal = null;
-      let bestProductClass = null;
-      let bestFareBasis = null;
-
-      for (const f of fares) {
-        const total = Number(
-          f?.totals?.fareTotal ??
-            f?.fareTotal ??
-            f?.passengerFares?.[0]?.fareAmount ??
-            f?.amount
-        );
-        if (!Number.isFinite(total) || total <= 0) continue;
-        if (bestTotal === null || total < bestTotal) {
-          bestTotal = total;
-          bestProductClass = f?.productClass || f?.fareClass || null;
-          bestFareBasis = f?.fareBasisCode || null;
-        }
-      }
-
-      if (bestTotal !== null) {
-        offers.push({
-          vendor_code: "indigo",
-          vendor_name: "IndiGo Search Portal",
-          airline_code: "6E",
-          airline_name: "IndiGo",
-          flight_number: flightNumber,
-          origin: jOrig,
-          destination: jDest,
-          departure_time: String(firstSeg?.designator?.departure || j.std || ""),
-          arrival_time: String(lastSeg?.designator?.arrival || j.sta || ""),
-          cabin: cabin || "Economy",
-          fare_family: bestProductClass || "Regular",
-          fare_basis: bestFareBasis,
-          corporate_code: corporateCode || null,
-          is_corporate: Boolean(corporateCode),
-          baggage: "15 kg check-in / 7 kg cabin",
-          refundable: null,
-          base_fare: null,
-          taxes: null,
-          total_fare: Math.round(bestTotal),
-          currency: "INR",
-          offer_ref: `${flightNumber}-${jOrig}-${jDest}-${bestProductClass || "STD"}`,
-          comparison_status: passengerCount === 1 ? "comparable" : "incomplete",
-        });
-      }
-    }
-  }
+  const flights = parseDetailedFlightsFromPayload(payload, {
+    origin: origin.toUpperCase(),
+    destination: destination.toUpperCase(),
+  });
+  const offers = flights.map((fl) => {
+    const lowest = fl.fares[0];
+    return {
+      vendor_code: "indigo",
+      vendor_name: "IndiGo Search Portal",
+      airline_code: "6E",
+      airline_name: "IndiGo",
+      flight_number: fl.flightNumber || "6E",
+      origin: fl.origin,
+      destination: fl.destination,
+      departure_time: fl.departureRaw,
+      arrival_time: fl.arrivalRaw,
+      cabin: cabin || lowest.cabin || "Economy",
+      fare_family: lowest.fareFamily,
+      fare_basis: lowest.fareBasis,
+      corporate_code: corporateCode || null,
+      is_corporate: Boolean(corporateCode),
+      baggage: "15 kg check-in / 7 kg cabin",
+      refundable: null,
+      base_fare: null,
+      taxes: null,
+      total_fare: lowest.totalFareInr,
+      currency: "INR",
+      offer_ref: `${fl.flightNumber}-${fl.origin}-${fl.destination}-${lowest.productClass || "STD"}`,
+      comparison_status: passengerCount === 1 ? "comparable" : "incomplete",
+    };
+  });
   offers.sort((a, b) => a.total_fare - b.total_fare);
   return offers;
 }
@@ -519,13 +407,15 @@ class IndiGoConnectorManager {
     if (this.context) {
       try {
         const pages = this.context.pages();
-        if (pages.length > 0 && !pages[0].isClosed()) {
-          this.page = pages[0];
+        const livePage = pages.find((p) => !p.isClosed());
+        if (livePage) {
+          this.page = livePage;
           return { context: this.context, page: this.page };
         }
       } catch {
-        await this.close();
+        // Fall through to clean context reset
       }
+      await this.close();
     }
 
     fs.mkdirSync(PROFILE_DIR, { recursive: true });
@@ -542,23 +432,43 @@ class IndiGoConnectorManager {
     };
 
     const browserChannel = getEnv("INDIGO_BROWSER_CHANNEL", "chrome");
-    try {
-      this.context = await chromium.launchPersistentContext(PROFILE_DIR, {
+    const launchWithChannel = () =>
+      chromium.launchPersistentContext(PROFILE_DIR, {
         ...launchOpts,
         ...(browserChannel ? { channel: browserChannel } : {}),
       });
+
+    try {
+      this.context = await launchWithChannel();
     } catch (err) {
       const msg = String(err?.message || err || "");
       if (msg.includes("ProcessSingleton") || msg.includes("already running") || msg.includes("Opening in existing browser session")) {
-        throw new Error(
-          "An older IndiGo Chrome window is still open using the session profile. Close that Chrome window (or restart npm run dev) and try again."
-        );
+        // Wait briefly in case user just closed Chrome and SingletonLock is still releasing
+        await new Promise((r) => setTimeout(r, 900));
+        try {
+          this.context = await launchWithChannel();
+        } catch (retryErr) {
+          const retryMsg = String(retryErr?.message || retryErr || "");
+          if (retryMsg.includes("ProcessSingleton") || retryMsg.includes("already running") || retryMsg.includes("Opening in existing browser session")) {
+            throw new Error(
+              "An older IndiGo Chrome window is still open using the session profile. Close that Chrome window (or restart npm run dev) and try again."
+            );
+          }
+          if (!browserChannel) throw retryErr;
+          this.context = await chromium.launchPersistentContext(PROFILE_DIR, launchOpts);
+        }
+      } else {
+        if (!browserChannel) throw err;
+        this.context = await chromium.launchPersistentContext(PROFILE_DIR, launchOpts);
       }
-      if (!browserChannel) throw err;
-      this.context = await chromium.launchPersistentContext(PROFILE_DIR, launchOpts);
     }
 
-    await this.context.addInitScript(STEALTH_CAPTURE_SCRIPT);
+    this.context.on("close", () => {
+      this.context = null;
+      this.page = null;
+      this.pendingOtp = null;
+    });
+
     const pages = this.context.pages();
     this.page = pages[0] || (await this.context.newPage());
     this.proxyKey = nextProxyKey;
@@ -611,6 +521,20 @@ class IndiGoConnectorManager {
     this.page = null;
   }
 
+  async _resetProfileDir() {
+    await this.close();
+    try {
+      fs.rmSync(PROFILE_DIR, { recursive: true, force: true, maxRetries: 3, retryDelay: 250 });
+    } catch (err) {
+      const msg = String(err?.message || err || "");
+      if (/ebusy|eperm|eacces/i.test(msg)) {
+        throw new Error(
+          "An older IndiGo Chrome window is still holding the session profile. Close that Chrome window and try again."
+        );
+      }
+    }
+  }
+
   async _coldSettleIfNeeded(context, page) {
     const cookies = await context.cookies("https://access.goindigo.in");
     const hasAkamai = cookies.some((c) => c.name === "_abck" || c.name === "bm_sz");
@@ -624,85 +548,24 @@ class IndiGoConnectorManager {
   async startLogin({ loginId, password, otpEmail, proxyUrl, savedSessionJson }) {
     return indigoGuard.authLock.acquire(async () => {
       indigoGuard.circuitBreaker.assertClosed();
-      const { context, page } = await this._ensureBrowser(proxyUrl);
+      let activeSavedSession = savedSessionJson || null;
 
-      if (savedSessionJson) {
-        await restoreSessionData(context, page, savedSessionJson);
-      }
-
-      await gotoResilient(page, PORTAL_LOGIN_URL);
-      await this._coldSettleIfNeeded(context, page);
-      await assertPageNotBlocked(page);
-
-      if (await isPortalAuthenticated(page)) {
-        indigoGuard.circuitBreaker.recordSuccess();
-        this.pendingOtp = null;
-        return {
-          status: "connected",
-          sessionData: await exportSessionData(context, page),
-        };
-      }
-
-      let userInput = await firstVisible(page, LOGIN_USER_SELECTORS, 4000);
-      if (!userInput) {
-        const loginTrigger = await firstVisible(
-          page,
-          ["button:has-text('Login')", "a:has-text('Login')", "text=/Partner Login/i"],
-          2500
-        );
-        if (loginTrigger) {
-          await loginTrigger.click({ timeout: 3000 }).catch(() => {});
-          await page.waitForTimeout(1200);
-          userInput = await firstVisible(page, LOGIN_USER_SELECTORS, 4000);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        // Fresh logins / expired sessions must start with a clean profile so stale
+        // Akamai/B2B cookies do not trigger net::ERR_FAILED on POST /session/v1/create.
+        if (!activeSavedSession || attempt > 0) {
+          await this._resetProfileDir();
         }
-      }
 
-      if (!userInput) {
-        if (await isPortalAuthenticated(page)) {
-          indigoGuard.circuitBreaker.recordSuccess();
-          return {
-            status: "connected",
-            sessionData: await exportSessionData(context, page),
-          };
+        const { context, page } = await this._ensureBrowser(proxyUrl);
+
+        const profileCookies = await context.cookies("https://access.goindigo.in").catch(() => []);
+        if (activeSavedSession && profileCookies.length === 0) {
+          await restoreSessionData(context, page, activeSavedSession);
         }
-        const preview = await page
-          .evaluate(() => (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 220))
-          .catch(() => "");
-        throw new Error(
-          `Could not locate IndiGo partner login form at ${page.url()}: ${preview}`
-        );
-      }
 
-      const passInput = await firstVisible(page, LOGIN_PASS_SELECTORS, 4000);
-      if (!passInput) {
-        throw new Error("Could not locate IndiGo password field on login form.");
-      }
-
-      await humanType(userInput, loginId);
-      await page.waitForTimeout(randRange(250, 500));
-      await humanType(passInput, password);
-      await page.waitForTimeout(randRange(300, 600));
-
-      const submitBtn = await firstVisible(
-        page,
-        [
-          "button[type='submit']:not([disabled])",
-          "button:has-text('Login'):not([disabled])",
-          "button:has-text('Sign In'):not([disabled])",
-          "button:has-text('Login')",
-          "button[type='submit']",
-          "input[type='submit']",
-        ],
-        4000
-      );
-      if (!submitBtn) {
-        throw new Error("Could not find Login submit button on IndiGo portal.");
-      }
-      await submitBtn.click({ timeout: 5000 });
-
-      const deadline = Date.now() + 20000;
-      while (Date.now() < deadline) {
-        await page.waitForTimeout(600);
+        await gotoResilient(page, PORTAL_LOGIN_URL);
+        await this._coldSettleIfNeeded(context, page);
         await assertPageNotBlocked(page);
 
         if (await isPortalAuthenticated(page)) {
@@ -714,40 +577,196 @@ class IndiGoConnectorManager {
           };
         }
 
-        const otpBox = await firstVisible(page, OTP_INPUT_SELECTORS, 400);
-        const splitOtpBoxes = await page.locator("input[maxlength='1']").count().catch(() => 0);
-        const hasOtpHeading = await page
-          .locator("text=/Enter OTP|Verify OTP|One Time Password|Verification Code/i")
-          .first()
-          .isVisible()
-          .catch(() => false);
-
-        if (otpBox || splitOtpBoxes >= 4 || hasOtpHeading) {
-          const challengeId = crypto.randomUUID().slice(0, 12);
-          const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-          this.pendingOtp = {
-            challengeId,
-            expiresAt,
-            loginId,
-            otpEmail,
+        let userInput = await firstVisible(page, LOGIN_USER_SELECTORS, 4000);
+        if (!userInput) {
+          const loginTrigger = await firstVisible(
             page,
-          };
-          return {
-            status: "awaiting_otp",
-            challengeId,
-            expiresAt,
-          };
+            ["button:has-text('Login')", "a:has-text('Login')", "text=/Partner Login/i"],
+            2500
+          );
+          if (loginTrigger) {
+            await loginTrigger.click({ timeout: 3000 }).catch(() => {});
+            await page.waitForTimeout(1200);
+            userInput = await firstVisible(page, LOGIN_USER_SELECTORS, 4000);
+          }
         }
 
-        const errMsg = await this._readVisibleLoginError(page);
-        if (errMsg) {
-          throw new Error(errMsg);
+        if (!userInput) {
+          if (await isPortalAuthenticated(page)) {
+            indigoGuard.circuitBreaker.recordSuccess();
+            return {
+              status: "connected",
+              sessionData: await exportSessionData(context, page),
+            };
+          }
+          const preview = await page
+            .evaluate(() => (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 220))
+            .catch(() => "");
+          throw new Error(
+            `Could not locate IndiGo partner login form at ${page.url()}: ${preview}`
+          );
         }
+
+        const passInput = await firstVisible(page, LOGIN_PASS_SELECTORS, 4000);
+        if (!passInput) {
+          throw new Error("Could not locate IndiGo password field on login form.");
+        }
+
+        // Remove only expired app auth tokens while keeping Akamai _abck / bm_sz cookies intact
+        await page
+          .evaluate(() => {
+            for (const key of ["bw_cntxt_val", "sessionStart", "aj12_lock"]) {
+              try { window.localStorage.removeItem(key); } catch {}
+            }
+          })
+          .catch(() => {});
+
+        await humanType(userInput, loginId);
+        await page.keyboard.press("Tab").catch(() => {});
+        await page.waitForTimeout(randRange(200, 400));
+        await humanType(passInput, password);
+        await page.keyboard.press("Tab").catch(() => {});
+        await page.waitForTimeout(randRange(350, 600));
+
+        const submitBtn = await firstVisible(
+          page,
+          [
+            ".popup-modal-with-content button[aria-label='Login'][aria-disabled='false']:not(.skyplus-button--disabled)",
+            ".login-password_button button[aria-label='Login']:not(.skyplus-button--disabled)",
+            ".popup-modal-with-content button[aria-label='Login']",
+            "button[aria-label='Login']:not(.skyplus-button--disabled)",
+            "button:has-text('Login'):not(.skyplus-button--disabled)",
+          ],
+          5000
+        );
+        if (!submitBtn) {
+          throw new Error("Could not find enabled Login button on IndiGo portal.");
+        }
+
+        let authNetworkFired = false;
+        let sessionCreateBlocked = false;
+        let credentialFailureMessage = null;
+
+        const trackAuthReq = (req) => {
+          const u = req.url().toLowerCase();
+          if (u.includes("goindigo.in") && (u.includes("login") || u.includes("otp") || u.includes("auth") || u.includes("token") || u.includes("session"))) {
+            authNetworkFired = true;
+          }
+        };
+        const trackAuthFail = (req) => {
+          const u = req.url().toLowerCase();
+          if (u.includes("session/v1/create") || u.includes("login")) {
+            sessionCreateBlocked = true;
+          }
+        };
+        const trackAuthRes = async (res) => {
+          const u = res.url().toLowerCase();
+          if (u.includes("session/v1/create") || u.includes("login")) {
+            if (res.status() >= 400) {
+              try {
+                const txt = await res.text();
+                const parsed = JSON.parse(txt);
+                const code = String(parsed?.errors?.code || "");
+                const msg = String(parsed?.errors?.message || "");
+                if (code.includes("Credentials:Failed") || /invalid user|invalid password|incorrect/i.test(msg)) {
+                  credentialFailureMessage = `IndiGo rejected credentials (${code || msg}). Verify Login ID and Password on Suppliers.`;
+                }
+              } catch {}
+            }
+          }
+        };
+
+        page.on("request", trackAuthReq);
+        page.on("requestfailed", trackAuthFail);
+        page.on("response", trackAuthRes);
+
+        let shouldRetryClean = false;
+        try {
+          await submitBtn.scrollIntoViewIfNeeded().catch(() => {});
+          await submitBtn.click({ timeout: 5000 });
+          await page.waitForTimeout(1800);
+
+          if (!authNetworkFired && (await submitBtn.isVisible().catch(() => false))) {
+            const box = await submitBtn.boundingBox().catch(() => null);
+            if (box) {
+              await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+            } else {
+              await passInput.press("Enter").catch(() => {});
+            }
+          }
+
+          const deadline = Date.now() + 20000;
+          while (Date.now() < deadline) {
+            await page.waitForTimeout(600);
+            await assertPageNotBlocked(page);
+
+            if (credentialFailureMessage) {
+              throw new Error(credentialFailureMessage);
+            }
+
+            if (await isPortalAuthenticated(page)) {
+              indigoGuard.circuitBreaker.recordSuccess();
+              this.pendingOtp = null;
+              return {
+                status: "connected",
+                sessionData: await exportSessionData(context, page),
+              };
+            }
+
+            const otpBox = await firstVisible(page, OTP_INPUT_SELECTORS, 400);
+            const splitOtpBoxes = await page.locator("input[maxlength='1']").count().catch(() => 0);
+            const hasOtpHeading = await page
+              .locator("text=/Enter OTP|Verify OTP|One Time Password|Verification Code/i")
+              .first()
+              .isVisible()
+              .catch(() => false);
+
+            if (otpBox || splitOtpBoxes >= 4 || hasOtpHeading) {
+              const challengeId = crypto.randomUUID().slice(0, 12);
+              const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+              this.pendingOtp = {
+                challengeId,
+                expiresAt,
+                loginId,
+                otpEmail,
+                page,
+              };
+              return {
+                status: "awaiting_otp",
+                challengeId,
+                expiresAt,
+              };
+            }
+
+            const errMsg = await this._readVisibleLoginError(page);
+            if (sessionCreateBlocked || (errMsg && /something went wrong|please try again/i.test(errMsg))) {
+              if (attempt === 0) {
+                shouldRetryClean = true;
+                activeSavedSession = null;
+                break;
+              }
+              throw new Error(
+                "IndiGo Partner Login returned 'Something went wrong, please try again.' (session/v1/create blocked). Wait 2-3 minutes or check your network/proxy."
+              );
+            }
+            if (errMsg) {
+              throw new Error(errMsg);
+            }
+          }
+        } finally {
+          page.off("request", trackAuthReq);
+          page.off("requestfailed", trackAuthFail);
+          page.off("response", trackAuthRes);
+        }
+
+        if (shouldRetryClean) {
+          continue;
+        }
+
+        throw new Error(
+          `Timed out waiting for IndiGo login or OTP screen (current URL: ${page.url()}).`
+        );
       }
-
-      throw new Error(
-        `Timed out waiting for IndiGo login or OTP screen (current URL: ${page.url()}).`
-      );
     });
   }
 
@@ -755,7 +774,7 @@ class IndiGoConnectorManager {
     try {
       const loc = page
         .locator(
-          "text=/invalid user|invalid password|incorrect otp|invalid otp|account locked|wrong otp|expired otp|failed to verify/i"
+          "text=/invalid user|invalid password|incorrect otp|invalid otp|account locked|wrong otp|expired otp|failed to verify|something went wrong|please try again|unable to process/i"
         )
         .first();
       if (await loc.isVisible()) {
@@ -805,15 +824,17 @@ class IndiGoConnectorManager {
       const verifyBtn = await firstVisible(
         page,
         [
+          "button[aria-label*='Verify' i]",
           "button:has-text('Verify')",
           "button:has-text('Submit')",
           "button:has-text('Continue')",
+          "button:has-text('Login'):not(.skyplus-button--disabled)",
           "button[type='submit']",
         ],
         2000
       );
       if (verifyBtn) {
-        await verifyBtn.click({ timeout: 5000 });
+        await verifyBtn.click({ force: true, timeout: 5000 });
       } else {
         await page.keyboard.press("Enter");
       }
@@ -950,16 +971,20 @@ class IndiGoConnectorManager {
         indigoGuard.circuitBreaker.assertClosed();
         const { context, page } = await this._ensureBrowser(proxyUrl);
 
-        if (savedSessionJson && !(await isPortalAuthenticated(page))) {
+        // Return to PORTAL_HOME_URL before inspecting auth or running fetchInPage so Chrome
+        // is never left stranded on about:blank or /booking/flight-select results page.
+        const curUrl = page.url();
+        if (!curUrl.includes("access.goindigo.in") || curUrl.includes("/booking/")) {
           await gotoResilient(page, PORTAL_HOME_URL);
-          await restoreSessionData(context, page, savedSessionJson);
-          await page.reload({ waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => {});
-          await page.waitForTimeout(1500);
+          await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+          await page.waitForTimeout(1000);
         }
 
-        if (!page.url().includes("access.goindigo.in")) {
+        if (savedSessionJson && !(await isPortalAuthenticated(page))) {
+          await restoreSessionData(context, page, savedSessionJson);
           await gotoResilient(page, PORTAL_HOME_URL);
-          await page.waitForTimeout(1500);
+          await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+          await page.waitForTimeout(1200);
         }
         await assertPageNotBlocked(page);
 
@@ -984,22 +1009,34 @@ class IndiGoConnectorManager {
 
           if (reqSpec) {
             const result = await page.evaluate(async (spec) => {
-              const resp = await fetch(spec.url, {
-                method: spec.method,
-                headers: spec.headers,
-                body: JSON.stringify(spec.body),
-                credentials: "include",
-              });
-              const text = await resp.text();
-              return { status: resp.status, text };
+              try {
+                const resp = await fetch(spec.url, {
+                  method: spec.method,
+                  headers: spec.headers,
+                  body: JSON.stringify(spec.body),
+                  credentials: "include",
+                });
+                const text = await resp.text();
+                return { status: resp.status, text, fetchError: null };
+              } catch (err) {
+                return {
+                  status: 0,
+                  text: "",
+                  fetchError: err && err.message ? err.message : String(err),
+                };
+              }
             }, reqSpec);
 
-            if (result.status === 401) {
+            if (result?.fetchError) {
+              // Transient Akamai/network abort on background fetch(): reload cleanly and use UI search
+              await gotoResilient(page, PORTAL_HOME_URL, 15000).catch(() => {});
+              await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+              await page.waitForTimeout(1200);
+            } else if (result?.status === 401) {
               throw new PortalSessionExpiredError(
                 "IndiGo session token expired (401). Verify OTP in Suppliers."
               );
-            }
-            if (result.status === 403 || result.status === 429) {
+            } else if (result?.status === 403 || result?.status === 429) {
               const mins = indigoGuard.circuitBreaker.trip(
                 `IndiGo returned HTTP ${result.status}`
               );
@@ -1007,10 +1044,17 @@ class IndiGoConnectorManager {
                 `IndiGo cooldown active (${mins} min remaining): HTTP ${result.status}`,
                 mins * 60
               );
-            }
-            if (result.status >= 200 && result.status < 300) {
-              indigoGuard.circuitBreaker.recordSuccess();
-              return JSON.parse(result.text);
+            } else if (result?.status >= 200 && result?.status < 300) {
+              try {
+                const parsed = JSON.parse(result.text);
+                const trips = parsed?.data?.trips ?? parsed?.trips;
+                if (Array.isArray(trips) && parsed?.status !== false) {
+                  indigoGuard.circuitBreaker.recordSuccess();
+                  return parsed;
+                }
+              } catch {
+                // Fall back cleanly to UI search when response isn't valid search JSON
+              }
             }
           }
         }
@@ -1130,9 +1174,19 @@ class IndiGoConnectorManager {
       const handler = async (resp) => {
         if (!isSearchApiUrl(resp.url())) return;
         const status = resp.status();
+        if (status === 401) {
+          page.off("response", handler);
+          resolve({ authExpiredStatus: status });
+          return;
+        }
         if (status === 403 || status === 429) {
           page.off("response", handler);
           resolve({ blockedStatus: status });
+          return;
+        }
+        if (status >= 400) {
+          page.off("response", handler);
+          resolve({ errorStatus: status });
           return;
         }
         if (status >= 200 && status < 300) {
@@ -1224,6 +1278,11 @@ class IndiGoConnectorManager {
     await searchBtn.click({ force: true, timeout: 10000 });
 
     const outcome = await responsePromise;
+    if (outcome?.authExpiredStatus) {
+      throw new PortalSessionExpiredError(
+        "IndiGo search session expired (401). Re-verify OTP on Suppliers."
+      );
+    }
     if (outcome?.blockedStatus) {
       const mins = indigoGuard.circuitBreaker.trip(
         `IndiGo returned HTTP ${outcome.blockedStatus}`
@@ -1233,9 +1292,17 @@ class IndiGoConnectorManager {
         mins * 60
       );
     }
+    if (outcome?.errorStatus) {
+      throw new Error(`IndiGo flight search API returned HTTP ${outcome.errorStatus}.`);
+    }
     if (!capturedJson) {
       throw new Error("Timed out waiting for IndiGo flight search API response.");
     }
+    // Reset Chrome cleanly back to home widget and wait for session telemetry to settle.
+    await page.waitForTimeout(400);
+    await gotoResilient(page, PORTAL_HOME_URL, 15000).catch(() => {});
+    await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(800);
     return capturedJson;
   }
 }

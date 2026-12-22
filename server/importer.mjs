@@ -299,6 +299,10 @@ export async function ensureSchema(client) {
 
     CREATE INDEX IF NOT EXISTS idx_pws_watch_checked
       ON price_watch_snapshots (watch_id, checked_at DESC);
+
+    ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS review_verdict TEXT;
+    ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS review_note TEXT;
+    ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
   `);
 }
 

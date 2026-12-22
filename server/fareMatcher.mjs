@@ -82,7 +82,7 @@ function toIstDateAndMinutes(dateOrIso) {
 }
 
 export function parseDetailedFlightsFromPayload(payload, { origin, destination }) {
-  const trips = payload?.data?.trips;
+  const trips = payload?.data?.trips ?? payload?.trips;
   if (!Array.isArray(trips)) return [];
 
   const flights = [];
@@ -92,35 +92,52 @@ export function parseDetailedFlightsFromPayload(payload, { origin, destination }
       const segs = Array.isArray(j.segments) ? j.segments : [];
       const firstSeg = segs[0] || j;
       const lastSeg = segs[segs.length - 1] || j;
-      const jOrig = String(firstSeg?.designator?.origin || j.origin || origin).toUpperCase();
+      const jOrig = String(
+        j?.designator?.origin || firstSeg?.designator?.origin || j.origin || origin
+      ).toUpperCase();
       const jDest = String(
-        lastSeg?.designator?.destination || j.destination || destination
+        j?.designator?.destination || lastSeg?.designator?.destination || j.destination || destination
       ).toUpperCase();
       const flightNums = segs
         .map((s) => {
-          const c = s?.identifier?.carrierCode || "6E";
-          const n = s?.identifier?.identifier || "";
+          const c = s?.identifier?.carrierCode || s?.carrierCode || "6E";
+          const n = s?.identifier?.identifier || s?.flightNumber || "";
           return n ? `${c}-${n}` : "";
         })
         .filter(Boolean);
-      const flightNumber = normalizeFlightNumber(
-        flightNums.join(" / ") || String(j.flightNumber || "")
+      let rawFlightStr = flightNums.join(" / ") || String(j.flightNumber || "");
+      if (!rawFlightStr && typeof j.segKey === "string") {
+        const segMatch = j.segKey.match(/^[A-Z]{3}(\d{1,5})[A-Z]{3}$/i);
+        if (segMatch) rawFlightStr = `6E-${segMatch[1]}`;
+      }
+      const flightNumber = normalizeFlightNumber(rawFlightStr);
+      const departureRaw = String(
+        j?.designator?.departure || firstSeg?.designator?.departure || j.std || ""
       );
-      const departureRaw = String(firstSeg?.designator?.departure || j.std || "");
-      const arrivalRaw = String(lastSeg?.designator?.arrival || j.sta || "");
+      const arrivalRaw = String(
+        j?.designator?.arrival || lastSeg?.designator?.arrival || j.sta || ""
+      );
 
-      const rawFares = Array.isArray(j.fares) ? j.fares : j.passengerFares ? [j] : [];
+      const rawFares = Array.isArray(j.passengerFares)
+        ? j.passengerFares
+        : Array.isArray(j.fares)
+          ? j.fares
+          : [];
       const fares = [];
       for (const f of rawFares) {
+        if (f?.isActive === false) continue;
         const total = Number(
-          f?.totals?.fareTotal ??
+          f?.totalFareAmount ??
+            f?.paxFares?.[0]?.fareAmount ??
+            f?.totals?.fareTotal ??
             f?.fareTotal ??
-            f?.passengerFares?.[0]?.fareAmount ??
             f?.amount
         );
         if (!Number.isFinite(total) || total <= 0) continue;
-        const pc = String(f?.productClass || f?.fareClass || "").trim().toUpperCase() || null;
-        const fareName = String(f?.productClassDescription || f?.fareType || f?.fareClass || "");
+        const pc = String(f?.productClass || "").trim().toUpperCase() || null;
+        const fareName = String(
+          f?.fareClass || f?.productClassDescription || f?.fareType || ""
+        );
         const cabin = classifyFareCabin(pc, fareName);
         fares.push({
           productClass: pc,
