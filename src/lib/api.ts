@@ -126,6 +126,8 @@ export interface JobRunItem {
   buckets_total: number;
   buckets_completed: number;
   current_step: string | null;
+  current_watch_ids?: string[];
+  current_route_label?: string | null;
   cancel_requested?: boolean;
   error_summary: string | null;
   otp_challenge?: OtpChallenge | null;

@@ -324,7 +324,7 @@ export function buildFetchInPageRequest(pageStorageMap, template, params) {
     }
   }
 
-  if (!Object.keys(headers).some((k) => k.toLowerCase() === "authorization")) {
+  if (missingRequired.has("authorization") && !Object.keys(headers).some((k) => k.toLowerCase() === "authorization")) {
     for (const [k, v] of Object.entries(pageStorageMap)) {
       if (/bw_cntxt|token|auth|user/i.test(k)) {
         const tok = findTokenInBlob(v);
@@ -1008,30 +1008,37 @@ class IndiGoConnectorManager {
             : null;
 
           if (reqSpec) {
-            const result = await page.evaluate(async (spec) => {
-              try {
-                const resp = await fetch(spec.url, {
-                  method: spec.method,
-                  headers: spec.headers,
-                  body: JSON.stringify(spec.body),
-                  credentials: "include",
-                });
-                const text = await resp.text();
-                return { status: resp.status, text, fetchError: null };
-              } catch (err) {
-                return {
-                  status: 0,
-                  text: "",
-                  fetchError: err && err.message ? err.message : String(err),
-                };
-              }
-            }, reqSpec);
+            const runFetchInPage = () =>
+              page.evaluate(async (spec) => {
+                try {
+                  const resp = await fetch(spec.url, {
+                    method: spec.method,
+                    headers: spec.headers,
+                    body: JSON.stringify(spec.body),
+                    credentials: "include",
+                  });
+                  const text = await resp.text();
+                  return { status: resp.status, text, fetchError: null };
+                } catch (err) {
+                  return {
+                    status: 0,
+                    text: "",
+                    fetchError: err && err.message ? err.message : String(err),
+                  };
+                }
+              }, reqSpec);
 
+            let result = await runFetchInPage();
             if (result?.fetchError) {
-              // Transient Akamai/network abort on background fetch(): reload cleanly and use UI search
+              console.warn(`[IndiGo fetchInPage] ${origin}->${destination} hit fetchError (${result.fetchError}); refreshing homepage and retrying after cooldown.`);
               await gotoResilient(page, PORTAL_HOME_URL, 15000).catch(() => {});
               await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
-              await page.waitForTimeout(1200);
+              await page.waitForTimeout(8000);
+              result = await runFetchInPage();
+            }
+
+            if (result?.fetchError) {
+              console.warn(`[IndiGo fetchInPage] retry failed (${result.fetchError}); falling back to UI search.`);
             } else if (result?.status === 401) {
               throw new PortalSessionExpiredError(
                 "IndiGo session token expired (401). Verify OTP in Suppliers."
@@ -1055,6 +1062,8 @@ class IndiGoConnectorManager {
               } catch {
                 // Fall back cleanly to UI search when response isn't valid search JSON
               }
+            } else {
+              console.warn(`[IndiGo fetchInPage] HTTP ${result?.status ?? "unknown"} for ${origin}->${destination}; falling back to UI search.`);
             }
           }
         }
@@ -1104,16 +1113,29 @@ class IndiGoConnectorManager {
     const listContainer = page.locator(`${containerSel} .city-selection__list`).first();
     await listContainer.waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
 
-    const candidates = [
-      listContainer.locator(`div[role='button']:has-text("${code}"), li:has-text("${code}")`).first(),
-      listContainer.locator(`text=/\\b${code}\\b/`).first(),
-    ];
-    for (const opt of candidates) {
-      if (await opt.isVisible().catch(() => false)) {
-        await opt.click();
-        await page.waitForTimeout(450);
-        return;
+    // Wait briefly if airport options are still hydrating; never click `.no-airport-found`!
+    for (let waitTry = 0; waitTry < 2; waitTry++) {
+      const candidates = [
+        listContainer.locator(`div[role='button']:not(.no-airport-found):has-text("${code}"), li:not(.no-airport-found):has-text("${code}")`).first(),
+        listContainer.locator(`:not(.no-airport-found) >> text=/\\b${code}\\b/`).first(),
+      ];
+      for (const opt of candidates) {
+        if (await opt.isVisible().catch(() => false)) {
+          const txt = await opt.innerText().catch(() => "");
+          if (/no airports? found/i.test(txt)) continue;
+          await opt.click();
+          await page.waitForTimeout(450);
+          const selectedTxt = await page
+            .locator(`[aria-label='${ariaName}']`)
+            .first()
+            .innerText()
+            .catch(() => "");
+          if (!/flying from\?|going to\?/i.test(selectedTxt)) {
+            return;
+          }
+        }
       }
+      await page.waitForTimeout(800);
     }
     throw new Error(`Could not select airport ${code} in ${ariaName} dropdown.`);
   }
@@ -1160,9 +1182,20 @@ class IndiGoConnectorManager {
         await page.waitForTimeout(500);
         return;
       }
-      const nextBtn = page.locator("button.rdrNextButton").first();
-      await nextBtn.click();
-      await page.waitForTimeout(250);
+      // IndiGo's `button.rdrNextButton` uses 0x0 CSS box with an inner `<i>` arrow, so
+      // Playwright `.click()` times out waiting for non-zero visibility; DOM `.click()` advances cleanly.
+      const advanced = await page.evaluate(() => {
+        const btn =
+          document.querySelector(".search-widget-form-body__departure button.rdrNextButton") ||
+          document.querySelector("button.rdrNextButton");
+        if (!btn || btn.disabled) return false;
+        btn.click();
+        return true;
+      });
+      if (!advanced) {
+        throw new Error(`Could not advance IndiGo calendar to ${targetMonthName}.`);
+      }
+      await page.waitForTimeout(300);
     }
 
     throw new Error(`Could not navigate IndiGo calendar to ${targetMonthName}.`);
@@ -1206,6 +1239,7 @@ class IndiGoConnectorManager {
 
     // Ensure clean home widget view before filling From/To/Date
     await gotoResilient(page, PORTAL_HOME_URL);
+    await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
     await page.waitForTimeout(1500);
     await assertPageNotBlocked(page);
 

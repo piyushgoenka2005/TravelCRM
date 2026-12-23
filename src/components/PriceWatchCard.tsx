@@ -15,6 +15,7 @@ import { formatMinorCurrency, SaaSPriceWatchItem } from "../lib/api";
 interface PriceWatchCardProps {
   watch: SaaSPriceWatchItem;
   busy?: boolean;
+  checking?: boolean;
   onRecheck: (watchId: string) => void;
   onTogglePause: (watch: SaaSPriceWatchItem) => void;
   onResolveFailure: (watch: SaaSPriceWatchItem) => void;
@@ -43,6 +44,7 @@ function formatIstShort(iso?: string | null): string {
 export function PriceWatchCard({
   watch,
   busy = false,
+  checking = false,
   onRecheck,
   onTogglePause,
   onResolveFailure,
@@ -50,12 +52,15 @@ export function PriceWatchCard({
   onDelete,
   onReview,
 }: PriceWatchCardProps) {
+  const isCheckingNow = checking || busy;
   const hasSavings = watch.price_delta != null && watch.price_delta > 0;
   const isDropped = watch.status === "price_dropped";
   const isFailing = watch.status === "failing";
   const isPaused = watch.status === "paused";
 
-  const statusBadge = isDropped
+  const statusBadge = isCheckingNow
+    ? { label: "Checking Price…", cls: "animate-pulse bg-amber-200 text-amber-900" }
+    : isDropped
     ? { label: "Price Dropped", cls: "bg-emerald-100 text-emerald-800" }
     : isFailing
       ? { label: "Failing", cls: "bg-red-100 text-red-700" }
@@ -73,12 +78,14 @@ export function PriceWatchCard({
 
   return (
     <div
-      className={`flex flex-col justify-between rounded-2xl border bg-white p-4 shadow-xs transition ${
-        isDropped
-          ? "border-emerald-200/90 ring-1 ring-emerald-100"
-          : isFailing
-            ? "border-red-200/90"
-            : "border-slate-200/90"
+      className={`flex flex-col justify-between rounded-2xl border p-4 shadow-xs transition ${
+        isCheckingNow
+          ? "border-amber-400 bg-amber-50/80 ring-2 ring-amber-300/70 shadow-sm"
+          : isDropped
+            ? "border-emerald-200/90 bg-white ring-1 ring-emerald-100"
+            : isFailing
+              ? "border-red-200/90 bg-white"
+              : "border-slate-200/90 bg-white"
       }`}
     >
       <div className="space-y-3">

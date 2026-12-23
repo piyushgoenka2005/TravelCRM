@@ -238,7 +238,7 @@ export function PriceWatchPage() {
           setError(err instanceof Error ? err.message : "Failed to poll job progress");
         }
       }
-    }, 2500);
+    }, 1500);
 
     return () => {
       cancelled = true;
@@ -800,19 +800,25 @@ export function PriceWatchPage() {
           </div>
         ) : (
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {visibleWatches.map((w) => (
-              <PriceWatchCard
-                key={w.id}
-                watch={w}
-                busy={cardBusyId === w.id}
-                onRecheck={handleRecheckCard}
-                onTogglePause={handleTogglePause}
-                onResolveFailure={handleResolveFailure}
-                onViewSnapshots={handleOpenSnapshots}
-                onReview={handleReview}
-                onDelete={handleDeleteWatch}
-              />
-            ))}
+            {visibleWatches.map((w) => {
+              const isCardChecking = Boolean(
+                activeJob?.status === "running" && activeJob.current_watch_ids?.includes(w.id)
+              );
+              return (
+                <PriceWatchCard
+                  key={w.id}
+                  watch={w}
+                  busy={cardBusyId === w.id}
+                  checking={isCardChecking}
+                  onRecheck={handleRecheckCard}
+                  onTogglePause={handleTogglePause}
+                  onResolveFailure={handleResolveFailure}
+                  onViewSnapshots={handleOpenSnapshots}
+                  onReview={handleReview}
+                  onDelete={handleDeleteWatch}
+                />
+              );
+            })}
           </div>
         )}
 

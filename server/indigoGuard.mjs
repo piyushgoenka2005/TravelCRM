@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { decryptSecret, encryptSecret } from "./db.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -140,7 +141,7 @@ function randomInt(min, max) {
 }
 
 class SerializedRateLimiter {
-  constructor({ maxPerMinute = 5, maxPerHour = 60, minGapMs = 3500, maxGapMs = 5000 } = {}) {
+  constructor({ maxPerMinute = 3, maxPerHour = 60, minGapMs = 9000, maxGapMs = 13000 } = {}) {
     this.maxPerMinute = maxPerMinute;
     this.maxPerHour = maxPerHour;
     this.minGapMs = minGapMs;
@@ -285,6 +286,13 @@ export function saveSearchTemplate(host, template, rawHeaders = {}) {
       if (v) liveMap[k] = String(v);
     }
     indigoGuard.liveRuntimeHeaders.set(host, liveMap);
+    if (Object.keys(liveMap).length > 0) {
+      fs.writeFileSync(
+        path.join(TEMPLATE_DIR, `${host}.runtime.enc`),
+        encryptSecret(JSON.stringify(liveMap)),
+        "utf8"
+      );
+    }
   } catch {
     // Non-fatal cache write failure
   }
@@ -294,6 +302,20 @@ export function loadSearchTemplate(host) {
   try {
     const file = path.join(TEMPLATE_DIR, `${host}.json`);
     if (!fs.existsSync(file)) return null;
+    if (!indigoGuard.liveRuntimeHeaders.has(host)) {
+      const encPath = path.join(TEMPLATE_DIR, `${host}.runtime.enc`);
+      if (fs.existsSync(encPath)) {
+        try {
+          const decrypted = decryptSecret(fs.readFileSync(encPath, "utf8"));
+          const parsedHeaders = JSON.parse(decrypted);
+          if (parsedHeaders && typeof parsedHeaders === "object") {
+            indigoGuard.liveRuntimeHeaders.set(host, parsedHeaders);
+          }
+        } catch {
+          // Ignore corrupted/stale encrypted header cache
+        }
+      }
+    }
     return JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
     return null;

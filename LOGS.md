@@ -1589,3 +1589,119 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
   - Reset `P9FZ8S_0` (`status = 'active'`, `consecutive_failures = 0`, `failure_code = NULL`, `failure_reason = NULL`, `last_checked_at = NULL`).
 - Verification:
   - `node --check server/indigoConnector.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 4.42s`).
+
+## Iteration 73 — Harden Batch `Run Price Check` Concurrency, Connection Refresh & Cooldown Resume
+
+### Last update
+
+`2026-12-22 12:02 IST` · Commit: `pending-manual-commit` — `Prevent duplicate Run Price Check jobs, refresh connection state per bucket, and expose interrupted status on cooldown pause`
+
+### Expected change and Functioning
+
+- Ensure clicking **Run Price Check** checks all eligible active PNRs (> 48 hours to departure, deduplicated by `(origin, destination, depart_date)`) sequentially in the background with live progress, OTP pause/resume, Stop support, and resumable `"interrupted"` status if IndiGo's rate-limit cooldown trips mid-run.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - Guarded `POST /api/v1/price-watch/run-async` against launching duplicate concurrent `price_watch` runs when a job is already `"running"`.
+  - Updated `executeDeduplicatedJob()` to refresh `getSearchConnection()` before each bucket and set `job.status = "interrupted"` when deferred by `CircuitOpenError` so the UI displays **Resume Remaining** cleanly.
+- Verification:
+  - Queried Neon DB: `22` eligible active watches across `22` unique route+date buckets (`depart_at > NOW() + 48 hours`).
+  - `node --check server/apiHandler.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 4.14s`).
+
+## Iteration 74 — Prevent Neon Postgres `ECONNRESET` Unhandled `'error'` Event Crashes
+
+### Last update
+
+`2026-12-22 12:18 IST` · Commit: `pending-manual-commit` — `Handle Neon pg pool/client ECONNRESET errors safely and retry transient disconnects once`
+
+### Expected change and Functioning
+
+- Prevent Node/Vite from crashing with `Unhandled 'error' event (read ECONNRESET)` when Neon serverless closes an idle TCP/TLS connection.
+- Automatically discard broken clients (`client.release(true)`) and retry transient `ECONNRESET` / connection-terminated errors once inside `withDb`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\db.mjs`:
+  - Added `sharedPool.on("error", ...)` listener and enabled `keepAlive: true` (`keepAliveInitialDelayMillis: 10000`, `idleTimeoutMillis: 10000`, `connectionTimeoutMillis: 15000`).
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - Updated `withDb()` to attach per-checkout `client.on("error", ...)` handlers, release broken sockets with `client.release(true)`, and retry once on transient `ECONNRESET` / connection errors (`isTransientDbError`).
+- Verification:
+  - Verified simulated `pool.emit('error', ECONNRESET)` logs `[Neon Pool Idle Error] read ECONNRESET` cleanly without crashing Node, followed by `GET /api/v1/health` returning `200 {"status":"ok","database":"neon_postgres"}`.
+  - `node --check server/db.mjs`, `node --check server/apiHandler.mjs`, and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 4.96s`).
+
+## Iteration 75 — Fix Cold-Start PostgreSQL `40P01` Deadlock in `ensureSchema()`
+
+### Last update
+
+`2026-12-22 12:28 IST` · Commit: `pending-manual-commit` — `Serialize cold-start ensureSchema() with a single-flight promise to eliminate concurrent DDL deadlocks`
+
+### Expected change and Functioning
+
+- Prevent PostgreSQL `40P01` (`deadlock detected` on `AccessExclusiveLock`) when the frontend fires parallel requests (`/api/v1/price-watches`, `/api/v1/alerts`, `/api/v1/connectors`, `/api/v1/jobs`) right after `npm run dev` starts.
+- Serialize `ensureSchema()` via a shared `schemaPromise` so only the first request executes schema checks/DDL while concurrent requests await the same promise cleanly.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - Added single-flight `schemaPromise` coordination around `ensureSchema(client)` inside `withDb()`.
+- Verification:
+  - Fired 5 simultaneous cold-start requests (`/api/v1/price-watches`, `/api/v1/alerts`, `/api/v1/connectors`, `/api/v1/jobs`, `/api/v1/health`) against Neon Postgres: all 5 returned HTTP `200` with zero deadlocks.
+  - `node --check server/apiHandler.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 4.56s`).
+
+## Iteration 76 — Keep `fetchInPage` Alive on Batch Runs & Fix `0x0` Calendar Arrow + `.no-airport-found` Guard
+
+### Last update
+
+`2026-12-22 13:00 IST` · Commit: `pending-manual-commit` — `Retry fetchInPage after homepage refresh, fix zero-size rdrNextButton click, and exclude no-airport-found nodes`
+
+### Expected change and Functioning
+
+- Keep long 22+ ticket **Run Price Check** batches running via `fetchInPage` by automatically refreshing `PORTAL_HOME_URL` (`networkidle` + `2s`) and retrying `fetchInPage` once on `fetchError` before falling back to UI clicking, with clear diagnostic warnings if fallback occurs.
+- Fix UI fallback failures on February/March 2027 dates (`button.rdrNextButton` has `0x0` CSS dimensions so Playwright `.click()` waited 30s) and prevent `_selectAirportField()` from clicking `"No airports found in <CODE>"` (`no-airport-found`) placeholders.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Added `runFetchInPage()` + one-time `PORTAL_HOME_URL` refresh retry before falling back to UI search, plus diagnostic `console.warn` logging for `fetchError` / non-2xx fallback reasons.
+  - Updated `_selectDepartureDate()` to advance months via `page.evaluate(() => btn.click())` on `.search-widget-form-body__departure button.rdrNextButton`.
+  - Updated `_selectAirportField()` to skip `.no-airport-found` / `No airports found` placeholders and retry briefly (`800ms`) while options hydrate, and added `networkidle` wait in `_runUiSearchAndCapture()`.
+- Neon DB cleanup:
+  - Reset `consecutive_failures = 0`, `failure_code = NULL`, `failure_reason = NULL` on the 11 failed watches (`CIVETE`, `P96VFF`, `GEFFFQ`, `DHLM3U`, `N7816Y`, `CJP2NB`, `P96VFF`, `E9IY2P`, `CJV7RB`, `E9IY2P`, `C98FPS`).
+- Verification:
+  - `node --check server/indigoConnector.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 14.42s`).
+  - Verified live Chrome calendar navigation through multiple months cleanly selected `Departure Date 4 Mar Thursday` (`selectedMar: true`).
+
+## Iteration 77 — Encrypted Runtime Header Cache, Anti-Burst Pacing, Neon Timeout Retry & Live Checking Card Highlight
+
+### Last update
+
+`2026-12-22 19:12 IST` · Commit: `pending-manual-commit` — `Persist encrypted search headers locally, slow fetchInPage pacing to prevent Akamai drops, fix Neon connect timeouts, and highlight active checking card`
+
+### Expected change and Functioning
+
+- Store encrypted runtime search headers (`user_key`) locally alongside the gitignored search template (`access.goindigo.in.runtime.enc`) so **Run Price Check** reuses an active session directly via `fetchInPage` even after restarting `npm run dev` (without forcing UI search #1 unless the session actually expired).
+- Reduce Akamai `Failed to fetch` drops during consecutive `fetchInPage` requests by slowing `SerializedRateLimiter` pacing (`3/min`, `9–13s` base gap + jitter), waiting `8s` after homepage refresh before retrying `fetchInPage`, and avoiding unsolicited `Authorization` header injection when the captured template did not use one.
+- Prevent `Connection terminated due to connection timeout` crashes during `pool.connect()` by placing `pool.connect()` inside the `withDb()` retry loop and raising `connectionTimeoutMillis` to `25000ms`.
+- Highlight whichever PNR card(s) are currently being checked during **Run Price Check** / **Re-check Now** in a distinct amber shade with an animated `"Checking Price…"` badge.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoGuard.mjs`:
+  - Adjusted `SerializedRateLimiter` defaults (`maxPerMinute = 3`, `minGapMs = 9000`, `maxGapMs = 13000`).
+  - Encrypted live runtime headers (`encryptSecret` -> `${host}.runtime.enc`) in `saveSearchTemplate()` and restored them cleanly in `loadSearchTemplate()`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\indigoConnector.mjs`:
+  - Restricted `buildFetchInPageRequest()` `Authorization` storage injection strictly to when `missingRequired.has("authorization")`.
+  - Increased homepage refresh cooldown wait on `fetchError` retry from `2s` to `8s` and verified airport trigger selection text updates in `_selectAirportField()`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\db.mjs`:
+  - Raised `connectionTimeoutMillis` from `15000` to `25000`.
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - Moved `pool.connect()` inside `withDb()` retry `try/catch` and expanded `isTransientDbError()` with `connection timeout` / `ECONNREFUSED`.
+  - Added `current_watch_ids` and `current_route_label` tracking on `executeDeduplicatedJob()` and `serializeJob()`.
+- `c:\Users\goenk\Desktop\Travelcrm\src\lib\api.ts`, `src\components\PriceWatchCard.tsx`, `src\pages\PriceWatchPage.tsx`:
+  - Added `current_watch_ids`, faster `1500ms` active job polling, and amber highlighted styling + `"Checking Price…"` badge on cards actively being checked.
+- Neon DB cleanup:
+  - Reset `consecutive_failures = 0`, `failure_code = NULL`, `failure_reason = NULL` on `P96VFF_0`, `CJP2NB_0`, `E9IY2P_1`, `CJV7RB_0`, `DHLM3U_0`.
+- Verification:
+  - `node --check server/db.mjs server/indigoGuard.mjs server/indigoConnector.mjs server/apiHandler.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 11.86s`).
+  - Verified `saveSearchTemplate` + `loadSearchTemplate` encrypts on disk (`user_key: "<redacted>"` in JSON) and restores `liveRuntimeHeaders` cleanly across in-memory clears.

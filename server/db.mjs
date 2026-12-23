@@ -109,7 +109,13 @@ export function getPool() {
     sharedPool = new Pool({
       connectionString,
       max: 5,
-      idleTimeoutMillis: 30000,
+      idleTimeoutMillis: 10000,
+      connectionTimeoutMillis: 25000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
+    });
+    sharedPool.on("error", (err) => {
+      console.warn("[Neon Pool Idle Error]", err?.message || err);
     });
   }
   return sharedPool;

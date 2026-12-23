@@ -127,6 +127,8 @@ function serializeJob(job) {
     buckets_total: job.buckets_total,
     buckets_completed: job.buckets_completed,
     current_step: job.current_step,
+    current_watch_ids: job.current_watch_ids || [],
+    current_route_label: job.current_route_label || null,
     cancel_requested: Boolean(job.cancel_requested),
     error_summary: job.error_summary,
     otp_challenge: job.otp_challenge || null,
@@ -353,8 +355,9 @@ function buildRouteDateBuckets(watches) {
   return Array.from(buckets.values());
 }
 
-async function executeDeduplicatedJob(job, conn) {
+async function executeDeduplicatedJob(job, initialConn) {
   let deferredByBreaker = 0;
+  let conn = initialConn;
   try {
     for (const bucket of job._buckets) {
       if (job._completedBucketKeys.has(bucket.key)) continue;
@@ -365,6 +368,9 @@ async function executeDeduplicatedJob(job, conn) {
         return { deferredByBreaker };
       }
 
+      conn = (await getSearchConnection()) || conn;
+      job.current_watch_ids = bucket.watches.map((w) => w.id);
+      job.current_route_label = `${bucket.origin}→${bucket.destination} (${bucket.travelDate})`;
       job.current_step = `Checking ${bucket.origin}→${bucket.destination} (${bucket.travelDate}) for ${bucket.watches.length} PNR(s)…`;
       try {
         const outcome = await fetchFlightsWithAutoRelogin({
@@ -379,6 +385,7 @@ async function executeDeduplicatedJob(job, conn) {
           job.status = "awaiting_otp";
           job.otp_challenge = outcome.challenge;
           job.current_step = `Paused for OTP on ${bucket.origin}→${bucket.destination}.`;
+          job.current_watch_ids = [];
           return { deferredByBreaker };
         }
         job.route_date_searches += 1;
@@ -416,16 +423,22 @@ async function executeDeduplicatedJob(job, conn) {
 
     if (job.cancel_requested) {
       job.status = "cancelled";
-    } else if (job.items_failed > 0 || deferredByBreaker > 0) {
+    } else if (deferredByBreaker > 0) {
+      job.status = "interrupted";
+    } else if (job.items_failed > 0) {
       job.status = "completed_with_errors";
     } else {
       job.status = "completed";
     }
     job.current_step = null;
+    job.current_watch_ids = [];
+    job.current_route_label = null;
     job.finished_at = new Date().toISOString();
     return { deferredByBreaker };
   } catch (fatalErr) {
     job.status = "completed_with_errors";
+    job.current_watch_ids = [];
+    job.current_route_label = null;
     job.error_summary = fatalErr instanceof Error ? fatalErr.message : "Price check failed.";
     job.finished_at = new Date().toISOString();
     return { deferredByBreaker };
@@ -433,18 +446,64 @@ async function executeDeduplicatedJob(job, conn) {
 }
 
 let schemaReady = false;
+let schemaPromise = null;
+
+function isTransientDbError(err) {
+  const code = String(err?.code || "").toUpperCase();
+  const msg = String(err?.message || err || "").toLowerCase();
+  return (
+    code === "ECONNRESET" ||
+    code === "ETIMEDOUT" ||
+    code === "EPIPE" ||
+    code === "ECONNREFUSED" ||
+    msg.includes("econnreset") ||
+    msg.includes("connection terminated") ||
+    msg.includes("connection timeout") ||
+    msg.includes("connection error") ||
+    msg.includes("terminating connection")
+  );
+}
 
 async function withDb(fn) {
   const pool = getPool();
-  const client = await pool.connect();
-  try {
-    if (!schemaReady) {
-      await ensureSchema(client);
-      schemaReady = true;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let client = null;
+    let connBroken = false;
+    const onClientError = (err) => {
+      connBroken = true;
+      console.warn("[Neon Client Error]", err?.message || err);
+    };
+    try {
+      client = await pool.connect();
+      client.on("error", onClientError);
+      if (!schemaReady) {
+        if (!schemaPromise) {
+          schemaPromise = ensureSchema(client)
+            .then(() => {
+              schemaReady = true;
+            })
+            .catch((err) => {
+              schemaPromise = null;
+              throw err;
+            });
+        }
+        await schemaPromise;
+      }
+      return await fn(client);
+    } catch (err) {
+      if (isTransientDbError(err)) {
+        connBroken = true;
+        if (attempt === 0) continue;
+      }
+      throw err;
+    } finally {
+      if (client) {
+        client.off("error", onClientError);
+        try {
+          client.release(connBroken);
+        } catch {}
+      }
     }
-    return await fn(client);
-  } finally {
-    client.release();
   }
 }
 
@@ -533,12 +592,22 @@ export async function handleApiRequest(req, res) {
 
       if (body.resume_job_id && jobRegistry.has(String(body.resume_job_id))) {
         const existingJob = jobRegistry.get(String(body.resume_job_id));
+        if (existingJob.status === "running") {
+          return sendJson(res, 200, serializeJob(existingJob));
+        }
         existingJob.status = "running";
         existingJob.otp_challenge = null;
         existingJob.error_summary = null;
         existingJob.cancel_requested = false;
+        existingJob.finished_at = null;
         void executeDeduplicatedJob(existingJob, conn);
         return sendJson(res, 200, serializeJob(existingJob));
+      }
+
+      for (const active of jobRegistry.values()) {
+        if (active.job_type === "price_watch" && active.status === "running") {
+          return sendJson(res, 200, serializeJob(active));
+        }
       }
 
       const enforceDue = Boolean(body.enforce_due);
