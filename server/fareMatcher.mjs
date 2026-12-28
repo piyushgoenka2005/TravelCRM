@@ -1,12 +1,13 @@
 const PRODUCT_CLASS_LABELS = {
   R: "Economy (Saver R)",
-  F: "Flexi Plus (F)",
-  M: "Super 6E (M)",
-  J: "Super 6E (J)",
-  O: "Economy (O)",
+  F: "Corporate Plus (F)",
+  M: "Corporate Fare (M)",
+  J: "Flexi Plus Fare (J)",
+  O: "IndiGo UpFront (O)",
   S: "Economy (S)",
   SM: "SME Corporate (SM)",
   CP: "Corporate (CP)",
+  BF: "Stretch Corporate (BF)",
   BR: "IndiGoStretch Business (BR)",
   BC: "IndiGoStretch Business (BC)",
 };
@@ -125,7 +126,11 @@ export function parseDetailedFlightsFromPayload(payload, { origin, destination }
           : [];
       const fares = [];
       for (const f of rawFares) {
-        if (f?.isActive === false) continue;
+        const pc = String(f?.productClass || "").trim().toUpperCase() || null;
+        const isActive = f?.isActive !== false;
+        // Corporate Plus (F) can return with isActive: false (shown greyed in Corporate Plus column);
+        // keep it available so corporate watches match Corporate Plus instead of falling back to Saver.
+        if (!isActive && pc !== "F") continue;
         const total = Number(
           f?.totalFareAmount ??
             f?.paxFares?.[0]?.fareAmount ??
@@ -134,7 +139,6 @@ export function parseDetailedFlightsFromPayload(payload, { origin, destination }
             f?.amount
         );
         if (!Number.isFinite(total) || total <= 0) continue;
-        const pc = String(f?.productClass || "").trim().toUpperCase() || null;
         const fareName = String(
           f?.fareClass || f?.productClassDescription || f?.fareType || ""
         );
@@ -145,6 +149,7 @@ export function parseDetailedFlightsFromPayload(payload, { origin, destination }
           fareFamily: formatProductClassLabel(pc, cabin),
           fareBasis: f?.fareBasisCode || null,
           totalFareInr: Math.round(total),
+          isActive,
         });
       }
 
@@ -211,7 +216,7 @@ export function matchWatchFare(flights, watch) {
   }
 
   // Step 2: Map fare class
-  // - Corporate tickets map to Economy class (lowest Economy fare on that same-timing flight).
+  // - Corporate tickets match Corporate Plus (F) first (including when isActive is false), never Saver (R) when F exists.
   // - Non-corporate tickets map to exact booked productClass first, then same cabin fallback.
   const isCorp = Boolean(watch.is_corporate || watch.corporate_code);
   const bookedPc = String(watch.product_class || "").trim().toUpperCase() || null;
@@ -221,11 +226,20 @@ export function matchWatchFare(flights, watch) {
   let mappingRule = "exact_class";
 
   if (isCorp) {
-    mappingRule = "corporate_mapped_to_economy";
-    const econFares = matchedFlight.fares.filter((f) => f.cabin === "Economy");
-    // Prefer Retail Economy (R) if available at the lowest Economy price, else lowest Economy fare.
-    const sortedEcon = [...econFares].sort((a, b) => a.totalFareInr - b.totalFareInr);
-    selectedFare = sortedEcon[0] || matchedFlight.fares[0];
+    const corpPlusFare =
+      matchedFlight.fares.find((f) => f.productClass === "F" && f.isActive !== false) ||
+      matchedFlight.fares.find((f) => f.productClass === "F") ||
+      null;
+    if (corpPlusFare) {
+      mappingRule = "corporate_plus_f";
+      selectedFare = corpPlusFare;
+    } else {
+      mappingRule = "corporate_fallback_economy";
+      const econFares = matchedFlight.fares.filter((f) => f.cabin === "Economy");
+      const corpStd = matchedFlight.fares.find((f) => f.productClass === "M") || null;
+      const sortedEcon = [...econFares].sort((a, b) => a.totalFareInr - b.totalFareInr);
+      selectedFare = corpStd || sortedEcon[0] || matchedFlight.fares[0];
+    }
   } else {
     if (bookedPc) {
       selectedFare = matchedFlight.fares.find((f) => f.productClass === bookedPc) || null;

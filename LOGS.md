@@ -1705,3 +1705,24 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
 - Verification:
   - `node --check server/db.mjs server/indigoGuard.mjs server/indigoConnector.mjs server/apiHandler.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 11.86s`).
   - Verified `saveSearchTemplate` + `loadSearchTemplate` encrypts on disk (`user_key: "<redacted>"` in JSON) and restores `liveRuntimeHeaders` cleanly across in-memory clears.
+
+## Iteration 78 — Match Corporate Tickets Against IndiGo `Corporate Plus` (`F`) Column Instead of `Saver fare` (`R`)
+
+### Last update
+
+`2026-12-26 13:31 IST` · Commit: `pending-manual-commit` — `Preserve Corporate Plus (F) fares in parseDetailedFlightsFromPayload and match corporate watches to Corporate Plus instead of Saver`
+
+### Expected change and Functioning
+
+- Verified against IndiGo Partner Portal's live `srp-additional/agent.json` & `SearchResultsApp` bundle (`71e9111de16fafba783259.js`): `productClass: "F"` is **Corporate Plus**, `productClass: "M"` is **Corporate Fare**, `productClass: "R"` is **Saver fare**, and `Corporate Plus (F)` is returned in `passengerFares` with `isActive: false` (greyed out in the UI table) when no corporate promocode is applied.
+- Updated only `server/fareMatcher.mjs` so corporate bookings (`is_corporate || corporate_code`) preserve and match `Corporate Plus (F)` first (`mapping_rule: "corporate_plus_f"`), rather than matching `Saver fare (R)`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\fareMatcher.mjs`:
+  - Updated `PRODUCT_CLASS_LABELS` (`F: "Corporate Plus (F)"`, `M: "Corporate Fare (M)"`, `J: "Flexi Plus Fare (J)"`, `O: "IndiGo UpFront (O)"`, `BF: "Stretch Corporate (BF)"`).
+  - Updated `parseDetailedFlightsFromPayload()` so `isActive: false` is preserved when `pc === "F"` instead of skipping `Corporate Plus`.
+  - Updated `matchWatchFare()` corporate branch to match `productClass === "F"` (`Corporate Plus`) first instead of the lowest Economy (`Saver R`) fare, with fallback to `M` / Economy only if `F` is absent.
+- Verification:
+  - Tested `parseDetailedFlightsFromPayload()` + `matchWatchFare()` with `{ M: 9180 (active), R: 8559 (active), F: 9283 (isActive: false), J: 10100 }`: corporate watch matched `9283` (`pc: "F"`, `Corporate Plus (F)`, `rule: "corporate_plus_f"`) while non-corporate `R` matched `8559` (`rule: "exact_class"`).
+  - `node --check server/fareMatcher.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 4.38s`).
