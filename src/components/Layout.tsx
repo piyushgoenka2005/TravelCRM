@@ -22,6 +22,9 @@ const topTabs = [
 
 function getPageTabTitle(pathname: string): string {
   if (pathname.startsWith("/search")) return "Flight Search";
+  if (pathname.startsWith("/bookings/pnr/")) {
+    return "PNR Itinerary";
+  }
   if (pathname.startsWith("/bookings/price-watch") || pathname.startsWith("/price-watch")) {
     return "Price watch";
   }

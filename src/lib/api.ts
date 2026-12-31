@@ -422,6 +422,7 @@ export async function startAsyncPriceCheck(payload?: {
   enforce_due?: boolean;
   include_sync?: boolean;
   resume_job_id?: string | null;
+  concurrency?: number;
 }): Promise<JobRunItem> {
   const res = await fetch(`${API_BASE}/price-watch/run-async`, {
     method: "POST",
@@ -430,6 +431,7 @@ export async function startAsyncPriceCheck(payload?: {
       enforce_due: payload?.enforce_due ?? false,
       include_sync: payload?.include_sync ?? false,
       resume_job_id: payload?.resume_job_id ?? null,
+      concurrency: payload?.concurrency ?? 3,
     }),
   });
   return parseJsonOrThrow(res, "Failed to start price check");
@@ -584,6 +586,26 @@ export interface SaaSPriceWatchItem {
   pax_count?: number;
   product_class?: string | null;
   booked_fare_estimated?: boolean;
+  actual_ticket_fare_inr?: number | null;
+  deducted_extras_inr?: number;
+  net_paid_inr?: number | null;
+  fare_breakdown?: {
+    formula?: string;
+    gross_total_inr?: number;
+    actual_ticket_total_inr?: number;
+    per_pax_ticket_inr?: number;
+    deducted_total_inr?: number;
+    per_pax_deducted_inr?: number;
+    kept_fuel_cute_fee_inr?: number;
+    pax_count?: number;
+    journey_share_count?: number;
+    deducted_items?: Array<{
+      code: string;
+      full_form: string;
+      category: string;
+      amount_inr: number;
+    }>;
+  } | null;
   review_verdict?: "confirmed" | "wrong_alert" | null;
   review_note?: string | null;
   reviewed_at?: string | null;
@@ -686,6 +708,77 @@ export async function recheckSaaSPriceWatch(
 ): Promise<{ watch: SaaSPriceWatchItem; evaluation?: Record<string, unknown>; error?: string }> {
   const res = await fetch(`${API_BASE}/price-watches/${watchId}/recheck`, { method: "POST" });
   return parseJsonOrThrow(res, "Re-check failed");
+}
+
+export interface PnrDetailResponse {
+  pnr: string;
+  booking_ref: string;
+  status: string;
+  booked_on: string | null;
+  booked_by: string;
+  lead_passenger: string;
+  email: string;
+  phone: string;
+  pax_count: number;
+  passengers: Array<{ name: string; seat: string | null; pax_type: string }>;
+  corporate_code: string | null;
+  product_class: string | null;
+  fare_brand_label: string;
+  international: string;
+  currency: string;
+  has_split_transfer: boolean;
+  flight_summary: {
+    total_booking_before_refunds_inr: number;
+    total_refund_inr: number;
+    airfare_charge_inr: number;
+    fuel_charge_inr: number;
+    aviation_security_fee_inr: number;
+    user_development_fee_inr: number;
+    statutory_tax_inr: number;
+    gst_inr: number;
+    seat_fee_inr: number;
+    total_gross_fare_inr: number;
+    comparable_ticket_fare_inr: number;
+    comparable_per_pax_inr: number;
+    deducted_total_inr: number;
+    deducted_per_pax_inr: number;
+    deducted_items: Array<{
+      code: string;
+      full_form: string;
+      category: string;
+      amount_inr: number;
+    }>;
+  };
+  watches: SaaSPriceWatchItem[];
+  snapshots: PriceWatchSnapshotItem[];
+  transactions: Array<{
+    payment_number: string;
+    transaction_date: string;
+    payment_dtm: string;
+    payment_status: string;
+    total_inr: number;
+    base_fare_inr: number;
+    payment_amount_inr: number;
+    pax_count: number;
+    first_leg: string;
+    flight_no: string;
+    dep_date: string;
+    source_file: string | null;
+    is_split_transfer: boolean;
+    deductibles: Array<{ code: string; full_form: string; amount_inr: number }>;
+  }>;
+}
+
+export async function getPnrDetail(pnr: string): Promise<PnrDetailResponse> {
+  const res = await fetch(`${API_BASE}/pnrs/${encodeURIComponent(pnr.trim().toUpperCase())}`);
+  return parseJsonOrThrow(res, "Failed to load PNR details");
+}
+
+export async function syncSaaSPriceWatchBooking(
+  watchId: string
+): Promise<{ watch: SaaSPriceWatchItem; cancelled?: boolean; error?: string }> {
+  const res = await fetch(`${API_BASE}/price-watches/${watchId}/sync-booking`, { method: "POST" });
+  return parseJsonOrThrow(res, "Booking sync failed");
 }
 
 export async function reviewSaaSPriceWatch(

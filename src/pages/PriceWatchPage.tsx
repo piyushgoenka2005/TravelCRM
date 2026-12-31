@@ -43,6 +43,7 @@ import {
   getReportInboxStatus,
   ReportInboxStatus,
   startAsyncPriceCheck,
+  syncSaaSPriceWatchBooking,
   TenantConfig,
   updateSaaSPriceWatchStatus,
 } from "../lib/api";
@@ -106,6 +107,7 @@ export function PriceWatchPage() {
   const [snapshotLoading, setSnapshotLoading] = useState(false);
 
   const [busy, setBusy] = useState(false);
+  const [concurrency, setConcurrency] = useState<1 | 3 | 4>(3);
   const [cardBusyId, setCardBusyId] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<JobRunItem | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -253,15 +255,24 @@ export function PriceWatchPage() {
   const latestJob = jobs[0];
 
   async function handleImportReport(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files ?? []);
     e.target.value = "";
-    if (!file) return;
+    if (files.length === 0) return;
     setBusy(true);
     setError(null);
     setStatusMessage(null);
     try {
-      const res = await importTransactionReport(await file.text(), file.name);
-      setStatusMessage(describePnrReportSync(res, `Imported ${file.name}`));
+      let lastRes = null;
+      for (const file of files) {
+        lastRes = await importTransactionReport(await file.text(), file.name);
+      }
+      if (lastRes) {
+        const label =
+          files.length === 1
+            ? `Imported ${files[0].name}`
+            : `Imported ${files.length} monthly reports`;
+        setStatusMessage(describePnrReportSync(lastRes, label));
+      }
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Transaction Report import failed");
@@ -279,6 +290,7 @@ export function PriceWatchPage() {
         enforce_due: false,
         include_sync: false,
         resume_job_id: resumeJobId ?? null,
+        concurrency,
       });
       setActiveJob(job);
     } catch (err) {
@@ -341,6 +353,29 @@ export function PriceWatchPage() {
         return;
       }
       setError(err instanceof Error ? err.message : "Re-check failed");
+    } finally {
+      setCardBusyId(null);
+    }
+  }
+
+  async function handleSyncBookingCard(watchId: string) {
+    setCardBusyId(watchId);
+    setError(null);
+    setStatusMessage(null);
+    try {
+      const res = await syncSaaSPriceWatchBooking(watchId);
+      if (res.error) {
+        setError(res.error);
+      } else if (res.cancelled) {
+        setStatusMessage(`PNR ${res.watch.pnr} is marked Cancelled on IndiGo Access.`);
+      } else {
+        setStatusMessage(
+          `Synced live itinerary for PNR ${res.watch.pnr} (${res.watch.flight_number}, ${res.watch.depart_at.slice(0, 10)}).`
+        );
+      }
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Booking sync failed");
     } finally {
       setCardBusyId(null);
     }
@@ -489,6 +524,7 @@ export function PriceWatchPage() {
             ref={reportInputRef}
             type="file"
             accept=".csv,text/csv"
+            multiple
             className="hidden"
             onChange={handleImportReport}
           />
@@ -511,6 +547,28 @@ export function PriceWatchPage() {
             <Clock className="h-3.5 w-3.5 text-[#5B4CE4]" />
             Run Deduplicated Tick
           </button>
+          <div className="inline-flex items-center rounded-xl border border-slate-200 bg-white p-0.5 text-[11px] font-semibold">
+            {([1, 3, 4] as const).map((level) => (
+              <button
+                key={level}
+                type="button"
+                disabled={busy || activeJob?.status === "running"}
+                onClick={() => setConcurrency(level)}
+                title={
+                  level === 1
+                    ? "Serial mode (1 check at a time, lowest block risk)"
+                    : `Check ${level} route+dates simultaneously`
+                }
+                className={`rounded-lg px-2 py-1 transition ${
+                  concurrency === level
+                    ? "bg-[#5B4CE4] text-white"
+                    : "text-slate-600 hover:bg-slate-50"
+                }`}
+              >
+                {level}x
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             disabled={busy || activeJob?.status === "running"}
@@ -520,7 +578,7 @@ export function PriceWatchPage() {
             <RefreshCw
               className={`h-3.5 w-3.5 ${busy || activeJob?.status === "running" ? "animate-spin" : ""}`}
             />
-            {activeJob?.status === "running" ? "Checking Fares..." : "Run Price Check"}
+            {activeJob?.status === "running" ? "Checking Fares..." : `Run Price Check (${concurrency}x)`}
           </button>
         </div>
       </div>
@@ -811,6 +869,7 @@ export function PriceWatchPage() {
                   busy={cardBusyId === w.id}
                   checking={isCardChecking}
                   onRecheck={handleRecheckCard}
+                  onSyncBooking={handleSyncBookingCard}
                   onTogglePause={handleTogglePause}
                   onResolveFailure={handleResolveFailure}
                   onViewSnapshots={handleOpenSnapshots}

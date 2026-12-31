@@ -108,9 +108,9 @@ export function getPool() {
       : rawUrl;
     sharedPool = new Pool({
       connectionString,
-      max: 5,
+      max: 10,
       idleTimeoutMillis: 10000,
-      connectionTimeoutMillis: 25000,
+      connectionTimeoutMillis: 30000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
     });

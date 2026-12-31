@@ -1726,3 +1726,28 @@ Replace fragile UI dropdown/date-picker clicking on repeat price checks with an 
 - Verification:
   - Tested `parseDetailedFlightsFromPayload()` + `matchWatchFare()` with `{ M: 9180 (active), R: 8559 (active), F: 9283 (isActive: false), J: 10100 }`: corporate watch matched `9283` (`pc: "F"`, `Corporate Plus (F)`, `rule: "corporate_plus_f"`) while non-corporate `R` matched `8559` (`rule: "exact_class"`).
   - `node --check server/fareMatcher.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 4.38s`).
+
+## Iteration 79 — Batch CSV Transaction Report Upserts & Eliminate Neon Pool Connection Timeouts
+
+### Last update
+
+`2026-12-29 10:27 IST` · Commit: `pending-manual-commit` — `Batch Transaction Report CSV inserts in chunks of 100, remove write locks from GET endpoints, and retry pool connect timeouts`
+
+### Expected change and Functioning
+
+- Eliminate `Error: timeout exceeded when trying to connect` during large Transaction Report CSV imports (`226+` watches) and parallel frontend refreshes.
+- Batch `transaction_report_rows` and `price_watches` upserts in `importTransactionReportCsv()` into chunks of 100 rows (~5–8 SQL queries instead of ~800+ sequential round-trips), remove `DELETE FROM price_watches` write locks from `GET /api/v1/price-watches` and `GET /api/v1/pnr-watches`, increase pool capacity (`max: 10`, `30s` connect timeout), and retry `"timeout exceeded"` / `"trying to connect"` in `withDb()`.
+
+### Edits made
+
+- `c:\Users\goenk\Desktop\Travelcrm\server\importer.mjs`:
+  - Rewrote `importTransactionReportCsv()` to deduplicate in memory and execute parameterized 100-row multi-value `INSERT ... ON CONFLICT (id) DO UPDATE` chunks inside `BEGIN ... COMMIT` (skipping redundant `ensureSchema()` inside the transaction lock).
+- `c:\Users\goenk\Desktop\Travelcrm\server\apiHandler.mjs`:
+  - Removed `DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'` from `GET /api/v1/pnr-watches` and `GET /api/v1/price-watches` (keeping `WHERE depart_at > NOW() + INTERVAL '48 hours'` read filters; pruning still runs on CSV import, `run-async`, and `scheduler/tick`).
+  - Added `"timeout exceeded"` and `"trying to connect"` to `isTransientDbError()` so `withDb()` retries `pool.connect()` timeouts once cleanly.
+- `c:\Users\goenk\Desktop\Travelcrm\server\db.mjs`:
+  - Raised Neon `pg.Pool` `max` from `5` to `10` and `connectionTimeoutMillis` from `25000` to `30000`.
+- Verification:
+  - Confirmed `TransactionReport_All_01Dec2026_27Dec2026_20261228192902.csv` (`226` watches: `185 active`, `26 cancelled`, `15 ancillary_only`) is stored cleanly in Neon.
+  - Dry-run batched 250-row / 250-PNR import benchmark completed in `5,702ms` (`5.7s`, rolled back cleanly without modifying production data); parallel `/api/v1/price-watches` (`171KB`), `/api/v1/alerts`, and `/api/v1/connectors` completed in `3,453ms` with HTTP `200`.
+  - `node --check server/db.mjs server/apiHandler.mjs server/importer.mjs` and `npm run build` (`tsc -b && vite build`) passed cleanly (`1603 modules transformed`, `built in 4.34s`).

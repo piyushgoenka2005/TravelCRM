@@ -77,7 +77,11 @@ export function OtpPromptModal({
         await onVerified();
         return;
       }
-      setInfo(`Fresh OTP requested for ${challenge.otp_email_id}.`);
+      if (updated.last_error) {
+        setError(updated.last_error);
+      } else {
+        setInfo(`Fresh OTP requested for ${challenge.otp_email_id}.`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not resend OTP.");
     } finally {
@@ -103,9 +107,15 @@ export function OtpPromptModal({
                 Enter IndiGo Verification OTP
               </h3>
               <p className="mt-1 text-xs text-slate-500">
-                Session expired for <strong>{challenge.login_id}</strong>. Enter the OTP sent to{" "}
-                <strong>{challenge.otp_email_id}</strong> to continue.
+                Verification needed for <strong>{challenge.login_id}</strong>. Enter the OTP sent
+                to <strong>{challenge.otp_email_id}</strong> to continue.
               </p>
+              {challenge.message &&
+                !/^Enter\s+(?:the\s+)?OTP sent to /i.test(challenge.message.trim()) && (
+                  <p className="mt-1.5 rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
+                    {challenge.message}
+                  </p>
+                )}
               <span className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
                 <Clock className="h-3 w-3" />
                 {remainingSeconds > 0

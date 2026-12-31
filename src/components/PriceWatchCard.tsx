@@ -1,6 +1,10 @@
+import { useState } from "react";
+import { Link } from "react-router-dom";
 import {
   AlertCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   History,
   Pause,
   Play,
@@ -17,6 +21,7 @@ interface PriceWatchCardProps {
   busy?: boolean;
   checking?: boolean;
   onRecheck: (watchId: string) => void;
+  onSyncBooking?: (watchId: string) => void;
   onTogglePause: (watch: SaaSPriceWatchItem) => void;
   onResolveFailure: (watch: SaaSPriceWatchItem) => void;
   onViewSnapshots: (watch: SaaSPriceWatchItem) => void;
@@ -46,14 +51,18 @@ export function PriceWatchCard({
   busy = false,
   checking = false,
   onRecheck,
+  onSyncBooking,
   onTogglePause,
   onResolveFailure,
   onViewSnapshots,
   onDelete,
   onReview,
 }: PriceWatchCardProps) {
+  const [showFareBreakdown, setShowFareBreakdown] = useState(false);
   const isCheckingNow = checking || busy;
   const hasSavings = watch.price_delta != null && watch.price_delta > 0;
+  const deductedExtrasInr = Number(watch.deducted_extras_inr ?? 0);
+  const deductedItems = watch.fare_breakdown?.deducted_items ?? [];
   const isDropped = watch.status === "price_dropped";
   const isFailing = watch.status === "failing";
   const isPaused = watch.status === "paused";
@@ -69,7 +78,13 @@ export function PriceWatchCard({
         : watch.status === "cancelled"
           ? { label: "Cancelled", cls: "bg-slate-200 text-slate-600" }
           : watch.status === "changed"
-            ? { label: "Itinerary Changed", cls: "bg-amber-100 text-amber-800" }
+            ? {
+                label:
+                  watch.failure_code === "PRE_REPORT_BOOKING"
+                    ? "Missing Prior Month"
+                    : "Itinerary Changed",
+                cls: "bg-amber-100 text-amber-800",
+              }
           : watch.status === "flown"
             ? { label: "Flown", cls: "bg-slate-100 text-slate-500" }
             : watch.status === "ancillary_only"
@@ -93,7 +108,13 @@ export function PriceWatchCard({
         <div className="flex items-start justify-between gap-2">
           <div>
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-sm font-bold text-slate-900">{watch.pnr}</span>
+              <Link
+                to={`/bookings/pnr/${watch.pnr}`}
+                className="text-sm font-bold text-[#001B94] hover:underline"
+                title="Open IndiGo-style Itinerary & Fare Breakdown Page"
+              >
+                {watch.pnr}
+              </Link>
               <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
                 {watch.booking_ref}
               </span>
@@ -170,13 +191,66 @@ export function PriceWatchCard({
           </div>
         </div>
 
-        {/* Failure Diagnostics (if failing or consecutive_failures > 0) */}
+        {/* Deducted Extras Transparency Strip */}
+        {(deductedExtrasInr > 0 || deductedItems.length > 0) && (
+          <div className="rounded-xl border border-slate-100 bg-slate-50/50 px-3 py-2 text-[11px] text-slate-600">
+            <button
+              type="button"
+              onClick={() => setShowFareBreakdown((prev) => !prev)}
+              className="flex w-full items-center justify-between text-left font-medium text-slate-600 hover:text-slate-900"
+            >
+              <span>
+                Excl.{" "}
+                <strong className="text-slate-800">
+                  {formatMinorCurrency(Math.round(deductedExtrasInr * 100), watch.currency)}
+                </strong>{" "}
+                optional extras
+                {watch.fare_breakdown?.gross_total_inr != null &&
+                (watch.pax_count ?? 1) === 1 &&
+                !watch.booked_fare_estimated
+                  ? ` (Gross ₹${Math.round(watch.fare_breakdown.gross_total_inr).toLocaleString("en-IN")})`
+                  : ""}
+              </span>
+              {showFareBreakdown ? (
+                <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+              )}
+            </button>
+            {showFareBreakdown && deductedItems.length > 0 && (
+              <div className="mt-2 space-y-1 border-t border-slate-200/70 pt-2 text-[10.5px]">
+                {deductedItems.map((item) => (
+                  <div key={item.code} className="flex items-center justify-between gap-2">
+                    <span className="truncate text-slate-600">
+                      <span className="font-semibold text-slate-700">{item.code}</span> ·{" "}
+                      {item.full_form}
+                    </span>
+                    <span className="shrink-0 font-semibold text-rose-600">
+                      −{formatMinorCurrency(Math.round(item.amount_inr * 100), watch.currency)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Failure / Info Diagnostics */}
         {(isFailing || watch.failure_reason) && (
-          <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50/70 p-2.5 text-[11px] text-red-700">
+          <div
+            className={`flex items-start gap-2 rounded-xl border p-2.5 text-[11px] ${
+              watch.failure_code === "PRE_REPORT_BOOKING"
+                ? "border-amber-200 bg-amber-50/70 text-amber-800"
+                : "border-red-200 bg-red-50/70 text-red-700"
+            }`}
+          >
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <div className="min-w-0">
               <div className="font-bold">
-                {watch.failure_code || "SUPPLIER_ERROR"} ({watch.consecutive_failures}/3 failures)
+                {watch.failure_code || "SUPPLIER_ERROR"}
+                {watch.failure_code === "PRE_REPORT_BOOKING"
+                  ? ""
+                  : ` (${watch.consecutive_failures}/3 failures)`}
               </div>
               {watch.failure_reason && <div className="truncate">{watch.failure_reason}</div>}
             </div>
@@ -201,6 +275,21 @@ export function PriceWatchCard({
             <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} />
             Re-check Now
           </button>
+
+          {onSyncBooking &&
+            (watch.status === "changed" ||
+              Boolean(watch.failure_reason?.includes("Could not find IndiGo flight")) ||
+              Boolean(watch.failure_reason?.includes("No IndiGo flights returned"))) && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onSyncBooking(watch.id)}
+                title="Pull latest flight number, departure time, and fare from IndiGo Access My Bookings"
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-[11px] font-semibold text-[#5B4CE4] hover:bg-indigo-100 disabled:opacity-50"
+              >
+                Sync PNR
+              </button>
+            )}
 
           <button
             type="button"
@@ -269,6 +358,13 @@ export function PriceWatchCard({
               </>
             )
           )}
+
+          <Link
+            to={`/bookings/pnr/${watch.pnr}`}
+            className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50/70 px-2.5 py-1.5 text-[11px] font-semibold text-[#001B94] hover:bg-blue-100"
+          >
+            Itinerary
+          </Link>
 
           <button
             type="button"

@@ -1,4 +1,10 @@
 import crypto from "node:crypto";
+import {
+  calculateComparableTicketFare,
+  sortPnrLedgerRows,
+  toNumericAmount,
+} from "./fareCalculator.mjs";
+import { classifyFareCabin } from "./fareMatcher.mjs";
 
 const MONTHS = {
   jan: "01",
@@ -143,6 +149,11 @@ function buildJourneys(row, productClasses) {
       flight: row["Third Leg Flight No"],
       dep: row["Third Leg Dep Date"],
     },
+    {
+      route: row["Fourth Leg"],
+      flight: row["Fourth Leg Flight No"],
+      dep: row["Fourth Leg Dep Date"],
+    },
   ]
     .map((l) => {
       const [origin = "", destination = ""] = String(l.route ?? "")
@@ -248,6 +259,9 @@ export async function ensureSchema(client) {
       product_class TEXT,
       booked_fare_estimated BOOLEAN NOT NULL DEFAULT FALSE,
       booked_amount BIGINT NOT NULL,
+      actual_ticket_fare_inr NUMERIC(12, 2),
+      deducted_extras_inr NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      fare_breakdown_json JSONB,
       net_paid_inr NUMERIC(12, 2) NOT NULL DEFAULT 0,
       base_fare_inr NUMERIC(12, 2) NOT NULL DEFAULT 0,
       currency TEXT NOT NULL DEFAULT 'INR',
@@ -276,6 +290,7 @@ export async function ensureSchema(client) {
       login_id TEXT NOT NULL,
       encrypted_password TEXT NOT NULL,
       otp_email_id TEXT NOT NULL DEFAULT '',
+      encrypted_imap_app_password TEXT,
       encrypted_proxy_url TEXT,
       encrypted_session_data TEXT,
       otp_challenge_id TEXT,
@@ -303,7 +318,189 @@ export async function ensureSchema(client) {
     ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS review_verdict TEXT;
     ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS review_note TEXT;
     ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+    ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS actual_ticket_fare_inr NUMERIC(12, 2);
+    ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS deducted_extras_inr NUMERIC(12, 2) NOT NULL DEFAULT 0;
+    ALTER TABLE price_watches ADD COLUMN IF NOT EXISTS fare_breakdown_json JSONB;
+    ALTER TABLE vendor_connections ADD COLUMN IF NOT EXISTS encrypted_imap_app_password TEXT;
   `);
+}
+
+function buildWatchesForPnrMap(pnrGroupMap, fallbackSourceFile = "stored_rows") {
+  const MIN_WATCH_LEAD_MS = 48 * 3600 * 1000;
+  const now = new Date();
+  const watchCutoffMs = now.getTime() + MIN_WATCH_LEAD_MS;
+  const watchById = new Map();
+
+  for (const [pnr, rawGroup] of pnrGroupMap.entries()) {
+    const group = sortPnrLedgerRows(rawGroup);
+    if (group.length === 0) continue;
+    const latest = group[group.length - 1];
+    const paxCount = Math.max(1, Math.trunc(toNumericAmount(latest.PaxCount) || 1));
+
+    const productClasses = String(latest.ProductClass ?? "")
+      .split("/")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const promoRaw = String(latest.BookingPromoCode ?? "").trim();
+    const promoUpper = promoRaw ? promoRaw.toUpperCase() : null;
+
+    const journeys = buildJourneys(latest, productClasses);
+    const journeyShareCount = Math.max(1, journeys.length);
+    const fareCalc = calculateComparableTicketFare(group, paxCount, journeyShareCount);
+    const isEstimated =
+      journeyShareCount > 1 ||
+      !fareCalc.hasInitialBookingRow ||
+      fareCalc.netBaseFareInr <= 0;
+
+    for (let jIdx = 0; jIdx < journeys.length; jIdx++) {
+      const j = journeys[jIdx];
+      if (j.departAt.getTime() <= watchCutoffMs) {
+        continue;
+      }
+      const watchId = `${pnr}_${jIdx}`;
+      let status = "active";
+      let failureCode = null;
+      let failureReason = null;
+
+      if (fareCalc.isCancelled) {
+        status = "cancelled";
+      } else if (fareCalc.isMissingInitialFare) {
+        status = "changed";
+        failureCode = "PRE_REPORT_BOOKING";
+        failureReason =
+          "Initial booking predates imported CSV dates; upload older month CSV or Sync PNR from IndiGo.";
+      } else if (fareCalc.isAncillaryOnly) {
+        status = "ancillary_only";
+      } else if (j.departAt.getTime() <= now.getTime()) {
+        status = "flown";
+      }
+
+      const cabinClass = classifyFareCabin(j.productClass);
+      const sourceLabel = latest._sourceFile || fallbackSourceFile;
+
+      watchById.set(watchId, [
+        watchId,
+        `BK-${pnr}`,
+        `BK-${pnr}`,
+        pnr,
+        latest.Name1 || "",
+        lastNameFromFull(latest.Name1),
+        j.flightNumber,
+        j.origin,
+        j.destination,
+        j.departAt.toISOString(),
+        cabinClass,
+        promoUpper,
+        Boolean(promoUpper),
+        paxCount,
+        j.productClass,
+        isEstimated,
+        fareCalc.bookedAmountMinor,
+        fareCalc.perPaxTicketInr,
+        fareCalc.perPaxExtrasInr,
+        JSON.stringify(fareCalc.breakdown),
+        fareCalc.grossReferenceInr,
+        fareCalc.netBaseFareInr,
+        latest.CurrencyCode || "INR",
+        status,
+        failureCode,
+        failureReason,
+        sourceLabel,
+      ]);
+    }
+  }
+  return Array.from(watchById.values());
+}
+
+async function upsertWatchRecords(client, watchRecords) {
+  const CHUNK_SIZE = 100;
+  let watchUpserts = 0;
+  for (let start = 0; start < watchRecords.length; start += CHUNK_SIZE) {
+    const chunk = watchRecords.slice(start, start + CHUNK_SIZE);
+    const params = [];
+    const valuesSql = chunk
+      .map((row) => {
+        const base = params.length;
+        params.push(...row);
+        return `(
+          $${base + 1}, 'default_agency', $${base + 2}, $${base + 3}, 'flight', 'indigo_6e',
+          $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7},
+          $${base + 8}, $${base + 9}, $${base + 10}, $${base + 11}, $${base + 12},
+          $${base + 13}, $${base + 14}, $${base + 15}, $${base + 16},
+          $${base + 17}, $${base + 18}, $${base + 19}, $${base + 20}::jsonb,
+          $${base + 21}, $${base + 22}, $${base + 23}, $${base + 24}, $${base + 25}, $${base + 26}, $${base + 27}
+        )`;
+      })
+      .join(", ");
+
+    const res = await client.query(
+      `
+      INSERT INTO price_watches (
+        id, tenant_id, booking_id, booking_ref, service_type, supplier_code,
+        pnr, passenger_name, passenger_last_name, flight_number,
+        origin, destination, depart_at, cabin_class, corporate_code,
+        is_corporate, pax_count, product_class, booked_fare_estimated,
+        booked_amount, actual_ticket_fare_inr, deducted_extras_inr, fare_breakdown_json,
+        net_paid_inr, base_fare_inr, currency, status, failure_code, failure_reason, source_file
+      ) VALUES ${valuesSql}
+      ON CONFLICT (id) DO UPDATE SET
+        passenger_name = EXCLUDED.passenger_name,
+        passenger_last_name = EXCLUDED.passenger_last_name,
+        flight_number = EXCLUDED.flight_number,
+        origin = EXCLUDED.origin,
+        destination = EXCLUDED.destination,
+        depart_at = EXCLUDED.depart_at,
+        cabin_class = EXCLUDED.cabin_class,
+        corporate_code = EXCLUDED.corporate_code,
+        is_corporate = EXCLUDED.is_corporate,
+        pax_count = EXCLUDED.pax_count,
+        product_class = EXCLUDED.product_class,
+        booked_fare_estimated = EXCLUDED.booked_fare_estimated,
+        booked_amount = EXCLUDED.booked_amount,
+        actual_ticket_fare_inr = EXCLUDED.actual_ticket_fare_inr,
+        deducted_extras_inr = EXCLUDED.deducted_extras_inr,
+        fare_breakdown_json = EXCLUDED.fare_breakdown_json,
+        net_paid_inr = EXCLUDED.net_paid_inr,
+        base_fare_inr = EXCLUDED.base_fare_inr,
+        price_delta = CASE
+          WHEN price_watches.current_amount IS NOT NULL
+            THEN EXCLUDED.booked_amount - price_watches.current_amount
+          ELSE NULL
+        END,
+        status = CASE
+          WHEN EXCLUDED.status IN ('cancelled', 'flown', 'ancillary_only', 'changed') THEN EXCLUDED.status
+          WHEN price_watches.status = 'paused' THEN 'paused'
+          WHEN price_watches.current_amount IS NOT NULL THEN
+            CASE
+              WHEN (EXCLUDED.booked_amount - price_watches.current_amount) > 0 THEN 'price_dropped'
+              ELSE 'active'
+            END
+          ELSE EXCLUDED.status
+        END,
+        failure_code = CASE
+          WHEN EXCLUDED.failure_code IS NOT NULL THEN EXCLUDED.failure_code
+          WHEN price_watches.failure_code = 'PRE_REPORT_BOOKING' AND EXCLUDED.status = 'active' THEN NULL
+          WHEN EXCLUDED.status = 'cancelled' THEN NULL
+          ELSE price_watches.failure_code
+        END,
+        failure_reason = CASE
+          WHEN EXCLUDED.failure_reason IS NOT NULL THEN EXCLUDED.failure_reason
+          WHEN price_watches.failure_code = 'PRE_REPORT_BOOKING' AND EXCLUDED.status = 'active' THEN NULL
+          WHEN EXCLUDED.status = 'cancelled' THEN NULL
+          ELSE price_watches.failure_reason
+        END,
+        review_verdict = CASE
+          WHEN price_watches.booked_amount IS DISTINCT FROM EXCLUDED.booked_amount THEN NULL
+          ELSE price_watches.review_verdict
+        END,
+        source_file = EXCLUDED.source_file,
+        updated_at = NOW()
+      `,
+      params
+    );
+    watchUpserts += res.rowCount || 0;
+  }
+  return watchUpserts;
 }
 
 export async function importTransactionReportCsv(client, csvText, sourceFile = "upload.csv") {
@@ -316,31 +513,94 @@ export async function importTransactionReportCsv(client, csvText, sourceFile = "
     throw new Error("CSV is missing required IndiGo Transaction Report columns (RecordLocator, First Leg).");
   }
 
+  const occCounts = new Map();
+  const txById = new Map();
+  const touchedPnrSet = new Set();
+
+  for (let idx = 0; idx < rows.length; idx++) {
+    const r = rows[idx];
+    const pnr = String(r.RecordLocator ?? "").trim().toUpperCase();
+    if (!pnr) continue;
+    touchedPnrSet.add(pnr);
+
+    // Key by business fields + intra-file occurrence count (NOT CSV line index) so
+    // re-importing overlapping date ranges never duplicates identical ledger rows.
+    const sig = JSON.stringify([
+      pnr,
+      r["Transaction Date"],
+      r.PaymentDtm,
+      r.BookingDate,
+      r.PaymentNumber,
+      r.PaymentAmount,
+      r.Total,
+      r.BaseFare,
+      r["First Leg"],
+      r["First Leg Dep Date"],
+    ]);
+    const occInFile = occCounts.get(sig) || 0;
+    occCounts.set(sig, occInFile + 1);
+
+    const rowId = crypto
+      .createHash("sha256")
+      .update(`${sig}|${occInFile}`)
+      .digest("hex")
+      .slice(0, 24);
+
+    txById.set(rowId, [
+      rowId,
+      sourceFile,
+      r["Transaction Date"] || null,
+      r.PaymentDtm || null,
+      r.BookingDate || null,
+      pnr,
+      r.PaymentMethodCode || null,
+      Math.trunc(toNum(r.PaymentNumber)),
+      toNum(r.PaymentAmount),
+      r.PaymentStatus || null,
+      r.BookingPromoCode || null,
+      r.ProductClass || null,
+      Math.max(1, Math.trunc(toNum(r.PaxCount) || 1)),
+      r.Name1 || null,
+      r.EmailAddress || null,
+      r.HomePhone || null,
+      r.CurrencyCode || "INR",
+      toNum(r.Total),
+      toNum(r.BaseFare),
+      toNum(r.OtherFeeTotal),
+      toNum(r.OtherSSRTotal),
+      r["First Leg"] || null,
+      r["First Leg Flight No"] || null,
+      r["First Leg Dep Date"] || null,
+      r["Second Leg"] || null,
+      r["Second Leg Flight No"] || null,
+      r["Second Leg Dep Date"] || null,
+      r["Third Leg"] || null,
+      r["Third Leg Flight No"] || null,
+      r["Third Leg Dep Date"] || null,
+      JSON.stringify(r),
+    ]);
+  }
+
+  const touchedPnrs = Array.from(touchedPnrSet);
+  const txRecords = Array.from(txById.values());
+  const CHUNK_SIZE = 100;
+
   await client.query("BEGIN");
   try {
-    await ensureSchema(client);
-
     let rawInserted = 0;
-    for (let idx = 0; idx < rows.length; idx++) {
-      const r = rows[idx];
-      const pnr = String(r.RecordLocator ?? "").trim().toUpperCase();
-      if (!pnr) continue;
-
-      const rowId = crypto
-        .createHash("sha256")
-        .update(
-          JSON.stringify([
-            pnr,
-            r["Transaction Date"],
-            r.PaymentDtm,
-            r.PaymentNumber,
-            r.PaymentAmount,
-            r.Total,
-            idx,
-          ])
-        )
-        .digest("hex")
-        .slice(0, 24);
+    for (let start = 0; start < txRecords.length; start += CHUNK_SIZE) {
+      const chunk = txRecords.slice(start, start + CHUNK_SIZE);
+      const params = [];
+      const valuesSql = chunk
+        .map((row) => {
+          const base = params.length;
+          params.push(...row);
+          const placeholders = row.map((_, idx) =>
+            idx === 30 ? `$${base + idx + 1}::jsonb` : `$${base + idx + 1}`
+          );
+          return `(${placeholders.join(", ")})`;
+        })
+        .join(", ");
 
       const res = await client.query(
         `
@@ -353,178 +613,44 @@ export async function importTransactionReportCsv(client, csvText, sourceFile = "
           second_leg, second_leg_flight_no, second_leg_dep_date,
           third_leg, third_leg_flight_no, third_leg_dep_date,
           raw_data
-        ) VALUES (
-          $1, $2, $3, $4, $5, $6,
-          $7, $8, $9, $10,
-          $11, $12, $13, $14, $15, $16,
-          $17, $18, $19, $20, $21,
-          $22, $23, $24,
-          $25, $26, $27,
-          $28, $29, $30,
-          $31::jsonb
-        )
+        ) VALUES ${valuesSql}
         ON CONFLICT (id) DO UPDATE SET
           source_file = EXCLUDED.source_file,
           raw_data = EXCLUDED.raw_data,
           imported_at = NOW()
         `,
-        [
-          rowId,
-          sourceFile,
-          r["Transaction Date"] || null,
-          r.PaymentDtm || null,
-          r.BookingDate || null,
-          pnr,
-          r.PaymentMethodCode || null,
-          Math.trunc(toNum(r.PaymentNumber)),
-          toNum(r.PaymentAmount),
-          r.PaymentStatus || null,
-          r.BookingPromoCode || null,
-          r.ProductClass || null,
-          Math.max(1, Math.trunc(toNum(r.PaxCount) || 1)),
-          r.Name1 || null,
-          r.EmailAddress || null,
-          r.HomePhone || null,
-          r.CurrencyCode || "INR",
-          toNum(r.Total),
-          toNum(r.BaseFare),
-          toNum(r.OtherFeeTotal),
-          toNum(r.OtherSSRTotal),
-          r["First Leg"] || null,
-          r["First Leg Flight No"] || null,
-          r["First Leg Dep Date"] || null,
-          r["Second Leg"] || null,
-          r["Second Leg Flight No"] || null,
-          r["Second Leg Dep Date"] || null,
-          r["Third Leg"] || null,
-          r["Third Leg Flight No"] || null,
-          r["Third Leg Dep Date"] || null,
-          JSON.stringify(r),
-        ]
+        params
       );
-      if (res.rowCount > 0) rawInserted++;
+      rawInserted += res.rowCount || 0;
     }
 
-    const byPnr = new Map();
-    for (const r of rows) {
-      const pnr = String(r.RecordLocator ?? "").trim().toUpperCase();
-      if (!pnr) continue;
-      if (!byPnr.has(pnr)) byPnr.set(pnr, []);
-      byPnr.get(pnr).push(r);
+    // Merge all stored historical rows in Neon for every touched PNR so partial or
+    // monthly CSV uploads (e.g. Jul + Aug + ... + Dec) never lose earlier Payment 1 rows.
+    const mergedByPnr = new Map();
+    if (touchedPnrs.length > 0) {
+      const histRes = await client.query(
+        `
+        SELECT pnr, source_file, raw_data
+        FROM transaction_report_rows
+        WHERE pnr = ANY($1::text[])
+        `,
+        [touchedPnrs]
+      );
+      for (const hr of histRes.rows) {
+        const pnr = String(hr.pnr || "").trim().toUpperCase();
+        if (!pnr || !hr.raw_data) continue;
+        const rowObj = { ...hr.raw_data, _sourceFile: hr.source_file || sourceFile };
+        if (!mergedByPnr.has(pnr)) mergedByPnr.set(pnr, []);
+        mergedByPnr.get(pnr).push(rowObj);
+      }
     }
 
-    const MIN_WATCH_LEAD_MS = 48 * 3600 * 1000;
-    const now = new Date();
-    const watchCutoffMs = now.getTime() + MIN_WATCH_LEAD_MS;
-    let watchUpserts = 0;
+    const watchRecords = buildWatchesForPnrMap(mergedByPnr, sourceFile);
 
     // Web check-in opens at 48 hours before departure; drop any watches inside that window.
     await client.query("DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'");
 
-    for (const [pnr, group] of byPnr.entries()) {
-      const latest = group[group.length - 1];
-      const paxCount = Math.max(1, Math.trunc(toNum(latest.PaxCount) || 1));
-      const paySum = group.reduce((acc, r) => acc + toNum(r.PaymentAmount), 0);
-      const hasNonZeroPayment = group.some((r) => toNum(r.PaymentAmount) !== 0);
-      const totalSum = group.reduce((acc, r) => acc + toNum(r.Total), 0);
-      const baseSum = group.reduce((acc, r) => acc + toNum(r.BaseFare), 0);
-      const netPaidInr = hasNonZeroPayment ? paySum : totalSum;
-
-      const productClasses = String(latest.ProductClass ?? "")
-        .split("/")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const promoRaw = String(latest.BookingPromoCode ?? "").trim();
-      const promoUpper = promoRaw ? promoRaw.toUpperCase() : null;
-
-      const hasInitialBookingRow = group.some(
-        (r) => Math.trunc(toNum(r.PaymentNumber)) <= 1 && toNum(r.BaseFare) > 0
-      );
-
-      const journeys = buildJourneys(latest, productClasses);
-      const journeyShareCount = Math.max(1, journeys.length);
-      const isEstimated = journeyShareCount > 1 || !hasInitialBookingRow || baseSum <= 0;
-
-      for (let jIdx = 0; jIdx < journeys.length; jIdx++) {
-        const j = journeys[jIdx];
-        if (j.departAt.getTime() <= watchCutoffMs) {
-          continue;
-        }
-        const watchId = `${pnr}_${jIdx}`;
-        let status = "active";
-        if (netPaidInr <= 0) {
-          status = "cancelled";
-        } else if (baseSum <= 0) {
-          status = "ancillary_only";
-        } else if (j.departAt.getTime() <= now.getTime()) {
-          status = "flown";
-        }
-
-        const perPaxInr =
-          netPaidInr > 0 ? netPaidInr / (paxCount * journeyShareCount) : 0;
-        const bookedAmountMinor = Math.max(0, Math.round(perPaxInr * 100));
-
-        await client.query(
-          `
-          INSERT INTO price_watches (
-            id, tenant_id, booking_id, booking_ref, service_type, supplier_code,
-            pnr, passenger_name, passenger_last_name, flight_number,
-            origin, destination, depart_at, cabin_class, corporate_code,
-            is_corporate, pax_count, product_class, booked_fare_estimated,
-            booked_amount, net_paid_inr, base_fare_inr, currency, status, source_file
-          ) VALUES (
-            $1, 'default_agency', $2, $3, 'flight', 'indigo_6e',
-            $4, $5, $6, $7,
-            $8, $9, $10, 'Economy', $11,
-            $12, $13, $14, $15,
-            $16, $17, $18, $19, $20, $21
-          )
-          ON CONFLICT (id) DO UPDATE SET
-            passenger_name = EXCLUDED.passenger_name,
-            passenger_last_name = EXCLUDED.passenger_last_name,
-            flight_number = EXCLUDED.flight_number,
-            origin = EXCLUDED.origin,
-            destination = EXCLUDED.destination,
-            depart_at = EXCLUDED.depart_at,
-            corporate_code = EXCLUDED.corporate_code,
-            is_corporate = EXCLUDED.is_corporate,
-            pax_count = EXCLUDED.pax_count,
-            product_class = EXCLUDED.product_class,
-            booked_fare_estimated = EXCLUDED.booked_fare_estimated,
-            booked_amount = EXCLUDED.booked_amount,
-            net_paid_inr = EXCLUDED.net_paid_inr,
-            base_fare_inr = EXCLUDED.base_fare_inr,
-            status = EXCLUDED.status,
-            source_file = EXCLUDED.source_file,
-            updated_at = NOW()
-          `,
-          [
-            watchId,
-            `BK-${pnr}`,
-            `BK-${pnr}`,
-            pnr,
-            latest.Name1 || "",
-            lastNameFromFull(latest.Name1),
-            j.flightNumber,
-            j.origin,
-            j.destination,
-            j.departAt.toISOString(),
-            promoUpper,
-            Boolean(promoUpper),
-            paxCount,
-            j.productClass,
-            isEstimated,
-            bookedAmountMinor,
-            netPaidInr,
-            baseSum,
-            latest.CurrencyCode || "INR",
-            status,
-            sourceFile,
-          ]
-        );
-        watchUpserts++;
-      }
-    }
+    const watchUpserts = await upsertWatchRecords(client, watchRecords);
 
     await client.query("COMMIT");
 
@@ -543,7 +669,7 @@ export async function importTransactionReportCsv(client, csvText, sourceFile = "
     return {
       sourceFile,
       rawUpserted: rawInserted,
-      uniquePnrsInFile: byPnr.size,
+      uniquePnrsInFile: touchedPnrs.length,
       watchJourneysUpserted: watchUpserts,
       dbTotals: countsRes.rows[0],
       watchStatusBreakdown: breakdownRes.rows,

@@ -196,8 +196,11 @@ export function ConnectorsPage() {
           login_id: updated.login_id,
           challenge_id: updated.otp_challenge_id ?? null,
           expires_at: updated.otp_challenge_expires_at ?? null,
-          message: `OTP sent to ${updated.otp_email_id}`,
+          message: updated.last_error || `OTP sent to ${updated.otp_email_id}`,
         });
+        if (updated.last_error) {
+          setDrawerError(updated.last_error);
+        }
         setOtpCode("");
         setDrawerStep("otp");
       } else if (updated.status === "error" && updated.last_error) {
@@ -306,7 +309,11 @@ export function ConnectorsPage() {
         return;
       }
       setRemainingSeconds(180);
-      setDrawerNotice(`Fresh OTP requested for ${otpChallenge.otp_email_id}.`);
+      if (updated.last_error) {
+        setDrawerError(updated.last_error);
+      } else {
+        setDrawerNotice(`Fresh OTP requested for ${otpChallenge.otp_email_id}.`);
+      }
     } catch (err) {
       if (err instanceof BackendUnavailableError) {
         setRemainingSeconds(180);
@@ -527,11 +534,15 @@ export function ConnectorsPage() {
                       type="password"
                       value={imapAppPassword}
                       onChange={(e) => setImapAppPassword(e.target.value)}
-                      placeholder="16-char Google App Password (optional)"
+                      placeholder={
+                        searchConnector?.imap_auto_otp
+                          ? "Saved (leave blank to keep existing App Password)"
+                          : "16-char Google App Password (for OTP Gmail)"
+                      }
                       className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-[#5B4CE4] focus:outline-none"
                     />
                     <span className="mt-1 block text-[11px] font-normal text-slate-400">
-                      Optional: leaves manual web OTP verification active unless configured.
+                      Enter the 16-char App Password of the Gmail mailbox above (spaces allowed) so login OTPs are captured automatically.
                     </span>
                   </label>
 

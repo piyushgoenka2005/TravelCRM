@@ -1,8 +1,16 @@
 import crypto from "node:crypto";
 import { decryptSecret, encryptSecret, getPool, maskProxyUrl } from "./db.mjs";
+import {
+  DEDUCTIBLE_CODE_META,
+  PRODUCT_CLASS_CATALOG,
+  calculateComparableTicketFare,
+  normalizePnrLedgerRows,
+  toNumericAmount,
+} from "./fareCalculator.mjs";
 import { matchWatchFare } from "./fareMatcher.mjs";
+import { pollForIndigoOtp } from "./imapOtp.mjs";
 import { indigoConnector } from "./indigoConnector.mjs";
-import { CircuitOpenError, PortalSessionExpiredError, indigoGuard } from "./indigoGuard.mjs";
+import { CircuitOpenError, indigoGuard, loadSearchTemplate, PortalSessionExpiredError } from "./indigoGuard.mjs";
 import { ensureSchema, importTransactionReportCsv } from "./importer.mjs";
 
 function formatIstDateOnly(val) {
@@ -50,7 +58,7 @@ function mapConnectorRow(r) {
     account_role: r.account_role,
     login_id: r.login_id,
     otp_email_id: r.otp_email_id,
-    imap_auto_otp: false,
+    imap_auto_otp: Boolean(r.encrypted_imap_app_password),
     has_proxy: Boolean(rawProxy),
     proxy_masked: maskProxyUrl(rawProxy),
     otp_challenge_id: r.otp_challenge_id,
@@ -68,6 +76,199 @@ function mapConnectorRow(r) {
       r.last_verified_at instanceof Date
         ? r.last_verified_at.toISOString()
         : r.last_verified_at,
+  };
+}
+
+export function buildPnrDetailPayload(pnr, watchRows = [], txDbRows = [], snapshotRows = []) {
+  const watches = watchRows.map(mapWatchRow);
+  const rawObjects = txDbRows
+    .map((r) => (r?.raw_data ? { ...r.raw_data, _sourceFile: r.source_file || null } : r))
+    .filter(Boolean);
+
+  const ledgerRows = normalizePnrLedgerRows(rawObjects);
+  const latest = ledgerRows[ledgerRows.length - 1] || {};
+  const first = ledgerRows[0] || latest;
+  const firstWatch = watches[0] || null;
+
+  const paxCount = Math.max(
+    1,
+    Number(firstWatch?.pax_count ?? (toNumericAmount(latest.PaxCount) || 1))
+  );
+  const journeyShareCount = Math.max(1, watches.length || 1);
+  const fareCalc =
+    ledgerRows.length > 0
+      ? calculateComparableTicketFare(ledgerRows, paxCount, journeyShareCount)
+      : null;
+
+  // Compute itemized Flight Summary + Refund Summary using same chronological Split-PNR scaling
+  let airfare = 0;
+  let fuelCharge = 0;
+  let asf = 0;
+  let udf = 0;
+  let statutoryTax = 0;
+  let gst = 0;
+  let seatFee = 0;
+  let totalRefundAbs = 0;
+  let grossChargedBeforeSplit = 0;
+  let hasSplitTransfer = false;
+
+  const statutoryCols = [
+    "TF", "PSF", "PSFR", "RCF", "PHF",
+    "AE", "BQ", "C4", "E7", "F6", "G8", "H9", "JC", "L7", "LK", "M6", "OP", "SG", "TP", "TR", "TS", "ZR",
+  ];
+
+  let runningPax =
+    ledgerRows.length > 0
+      ? Math.max(1, Math.trunc(toNumericAmount(ledgerRows[0].PaxCount) || paxCount))
+      : paxCount;
+
+  const transactions = [];
+
+  for (const r of ledgerRows) {
+    const pNum = Math.trunc(toNumericAmount(r.PaymentNumber));
+    const base = toNumericAmount(r.BaseFare);
+    const total = toNumericAmount(r.Total);
+    const payAmt = toNumericAmount(r.PaymentAmount);
+    const otherFee = toNumericAmount(r.OtherFeeTotal);
+    const rowPax = Math.max(1, Math.trunc(toNumericAmount(r.PaxCount) || runningPax));
+
+    const isSplit =
+      pNum >= 2 &&
+      total === 0 &&
+      base === 0 &&
+      payAmt < 0 &&
+      runningPax > 0 &&
+      rowPax < runningPax;
+
+    const rowDeductibles = [];
+    for (const [code, meta] of Object.entries(DEDUCTIBLE_CODE_META)) {
+      const v = toNumericAmount(r[code]);
+      if (v) rowDeductibles.push({ code, full_form: meta.fullForm, amount_inr: v });
+    }
+    if (base === 0 && otherFee !== 0) {
+      rowDeductibles.push({
+        code: "OtherFeeTotal",
+        full_form: "Post-Booking Convenience / Service Fee",
+        amount_inr: otherFee,
+      });
+    }
+
+    transactions.push({
+      payment_number: r.PaymentNumber || "",
+      transaction_date: r["Transaction Date"] || "",
+      payment_dtm: r.PaymentDtm || "",
+      payment_status: r.PaymentStatus || "",
+      total_inr: total,
+      base_fare_inr: base,
+      payment_amount_inr: payAmt,
+      pax_count: rowPax,
+      first_leg: r["First Leg"] || "",
+      flight_no: r["First Leg Flight No"] || "",
+      dep_date: r["First Leg Dep Date"] || "",
+      source_file: r._sourceFile || null,
+      is_split_transfer: isSplit,
+      deductibles: rowDeductibles,
+    });
+
+    if (isSplit) {
+      hasSplitTransfer = true;
+      const ratio = rowPax / runningPax;
+      airfare *= ratio;
+      fuelCharge *= ratio;
+      asf *= ratio;
+      udf *= ratio;
+      statutoryTax *= ratio;
+      gst *= ratio;
+      seatFee *= ratio;
+      totalRefundAbs += Math.abs(payAmt);
+      runningPax = rowPax;
+      continue;
+    }
+
+    runningPax = rowPax;
+    if (total > 0) grossChargedBeforeSplit += total;
+    if (total < 0) totalRefundAbs += Math.abs(total);
+
+    airfare += base;
+    if (base !== 0) fuelCharge += otherFee;
+    asf += toNumericAmount(r.ASF);
+    udf += toNumericAmount(r.UDF) + toNumericAmount(r.UDFR);
+    gst += toNumericAmount(r.GST) + toNumericAmount(r.IGT);
+    seatFee += toNumericAmount(r.SEAT);
+    for (const col of statutoryCols) {
+      statutoryTax += toNumericAmount(r[col]);
+    }
+  }
+
+  const r2 = (n) => Math.round(n * 100) / 100;
+  const rawPc = String(firstWatch?.product_class || latest.ProductClass || "F").split("/")[0].trim().toUpperCase();
+  const fareMetaCatalog = PRODUCT_CLASS_CATALOG[rawPc] || null;
+  const syncedPassengers = watchRows.find((w) => Array.isArray(w?.fare_breakdown_json?.synced_passengers))
+    ?.fare_breakdown_json?.synced_passengers;
+
+  const isCancelledAll =
+    Boolean(fareCalc?.isCancelled) ||
+    (watches.length > 0 && watches.every((w) => w.status === "cancelled"));
+
+  return {
+    pnr,
+    booking_ref: firstWatch?.booking_ref || `BK-${pnr}`,
+    status: isCancelledAll
+      ? "cancelled"
+      : firstWatch?.status || "active",
+    booked_on: latest.BookingDate || first.BookingDate || null,
+    booked_by: latest.SourceOrganizationCode || latest.SourceAgentCode || "KTCCU336",
+    lead_passenger: latest.Name1 || firstWatch?.passenger_last_name || "",
+    email: latest.EmailAddress || "",
+    phone: latest.HomePhone || "",
+    pax_count: paxCount,
+    passengers:
+      Array.isArray(syncedPassengers) && syncedPassengers.length > 0
+        ? syncedPassengers
+        : [
+            {
+              name: latest.Name1 || firstWatch?.passenger_last_name || "Lead Passenger",
+              seat: null,
+              pax_type: "ADT",
+            },
+          ],
+    corporate_code:
+      firstWatch?.corporate_code ||
+      (latest.BookingPromoCode ? String(latest.BookingPromoCode).trim().toUpperCase() : null),
+    product_class: firstWatch?.product_class || latest.ProductClass || null,
+    fare_brand_label: fareMetaCatalog?.label || firstWatch?.cabin_class || "Economy",
+    international: latest.International || "D",
+    currency: firstWatch?.currency || latest.CurrencyCode || "INR",
+    has_split_transfer: hasSplitTransfer,
+    flight_summary: {
+      total_booking_before_refunds_inr: r2(grossChargedBeforeSplit),
+      total_refund_inr: r2(totalRefundAbs),
+      airfare_charge_inr: r2(airfare),
+      fuel_charge_inr: r2(fuelCharge),
+      aviation_security_fee_inr: r2(asf),
+      user_development_fee_inr: r2(udf),
+      statutory_tax_inr: r2(statutoryTax),
+      gst_inr: r2(gst),
+      seat_fee_inr: r2(seatFee),
+      total_gross_fare_inr: fareCalc?.grossReferenceInr ?? 0,
+      comparable_ticket_fare_inr: fareCalc?.actualTicketTotalInr ?? 0,
+      comparable_per_pax_inr:
+        fareCalc?.perPaxTicketInr ??
+        (firstWatch ? Math.round((firstWatch.booked_amount / 100) * 100) / 100 : 0),
+      deducted_total_inr: fareCalc?.deductedExtrasTotalInr ?? 0,
+      deducted_per_pax_inr: fareCalc?.perPaxExtrasInr ?? 0,
+      deducted_items: fareCalc?.breakdown?.deducted_items || [],
+    },
+    watches,
+    snapshots: snapshotRows.map((s) => ({
+      id: s.id,
+      watch_id: s.watch_id,
+      checked_amount: Number(s.checked_amount ?? 0),
+      currency: s.currency || "INR",
+      raw_fare_meta: s.raw_fare_meta || null,
+      checked_at: s.checked_at instanceof Date ? s.checked_at.toISOString() : String(s.checked_at),
+    })),
+    transactions,
   };
 }
 
@@ -93,6 +294,12 @@ function mapWatchRow(r) {
     product_class: r.product_class,
     booked_fare_estimated: Boolean(r.booked_fare_estimated),
     booked_amount: Number(r.booked_amount ?? 0),
+    actual_ticket_fare_inr:
+      r.actual_ticket_fare_inr != null ? Number(r.actual_ticket_fare_inr) : null,
+    deducted_extras_inr:
+      r.deducted_extras_inr != null ? Number(r.deducted_extras_inr) : 0,
+    net_paid_inr: r.net_paid_inr != null ? Number(r.net_paid_inr) : null,
+    fare_breakdown: r.fare_breakdown_json ?? null,
     currency: r.currency || "INR",
     status: r.status,
     current_amount: r.current_amount != null ? Number(r.current_amount) : null,
@@ -154,20 +361,125 @@ async function getSearchConnection() {
   });
 }
 
-async function attemptAutoLoginForConn(conn) {
+async function resolveLoginWithAutoOtp({ startResult, otpEmail, imapAppPassword, triggeredAtMs }) {
+  if (startResult?.status !== "awaiting_otp") {
+    return { ...startResult, autoOtpError: null };
+  }
+  const cleanAppPassword = String(imapAppPassword || "").replace(/\s+/g, "").trim();
+  if (!otpEmail) {
+    return {
+      ...startResult,
+      autoOtpError: "Gmail address for OTP is not configured on Suppliers.",
+    };
+  }
+  if (!cleanAppPassword) {
+    return {
+      ...startResult,
+      autoOtpError:
+        "Gmail App Password is not saved on Suppliers yet. Save your 16-char App Password to enable Auto-OTP.",
+    };
+  }
+
+  try {
+    console.log(`[Auto-OTP] Polling ${otpEmail} for up to 60s for forwarded IndiGo OTP email...`);
+    const otpMatch = await pollForIndigoOtp({
+      email: otpEmail,
+      appPassword: cleanAppPassword,
+      sinceMs: triggeredAtMs || Date.now(),
+      timeoutMs: 60_000,
+      pollIntervalMs: 3000,
+    });
+    if (!otpMatch?.otp) {
+      return {
+        ...startResult,
+        autoOtpError: `No forwarded IndiGo OTP email arrived in ${otpEmail} within 60s. Check your Gmail forwarding rule (donotreply@goindigo.in -> ${otpEmail}) or enter the OTP manually.`,
+      };
+    }
+
+    console.log(`[Auto-OTP] Found OTP from "${otpMatch.subject || "IndiGo"}"; submitting automatically.`);
+    const verified = await indigoConnector.verifyOtp({ otpCode: otpMatch.otp });
+    return {
+      status: verified.status || "connected",
+      sessionData: verified.sessionData,
+      autoOtpError: null,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || "IMAP auto-OTP failed");
+    console.warn(`[Auto-OTP] Fallback to manual OTP: ${msg}`);
+    return {
+      ...startResult,
+      autoOtpError: msg,
+    };
+  }
+}
+
+let inFlightAutoLoginPromise = null;
+let lastAutoLoginCompletedAt = 0;
+
+export async function runSingleFlightAutoLogin(
+  conn,
+  {
+    staleThresholdMs = 30_000,
+    fetchLatestConn = () => getSearchConnection(),
+    loginRunner = _attemptAutoLoginForConnOnce,
+  } = {}
+) {
+  if (inFlightAutoLoginPromise) {
+    return inFlightAutoLoginPromise;
+  }
+
+  inFlightAutoLoginPromise = (async () => {
+    const freshConn = (await fetchLatestConn().catch(() => null)) || conn;
+    const recentlyConnected = Date.now() - lastAutoLoginCompletedAt < staleThresholdMs;
+    if (
+      freshConn?.status === "connected" &&
+      freshConn?.encrypted_session_data &&
+      (recentlyConnected || conn?.status !== "connected")
+    ) {
+      return {
+        otpRequired: false,
+        savedSessionJson: decryptSecret(freshConn.encrypted_session_data),
+      };
+    }
+
+    const res = await loginRunner(freshConn);
+    if (!res?.otpRequired && res?.savedSessionJson) {
+      lastAutoLoginCompletedAt = Date.now();
+    }
+    return res;
+  })().finally(() => {
+    inFlightAutoLoginPromise = null;
+  });
+
+  return inFlightAutoLoginPromise;
+}
+
+async function _attemptAutoLoginForConnOnce(conn) {
   const password = conn.encrypted_password ? decryptSecret(conn.encrypted_password) : "";
   if (!password) {
     throw new PortalSessionExpiredError("IndiGo credentials expired. Update on Suppliers.");
   }
   const proxyUrl = conn.encrypted_proxy_url ? decryptSecret(conn.encrypted_proxy_url) : "";
-  const loginRes = await indigoConnector.startLogin({
+  const imapAppPassword = conn.encrypted_imap_app_password
+    ? decryptSecret(conn.encrypted_imap_app_password)
+    : "";
+  const loginTriggeredAt = Date.now();
+  const startRes = await indigoConnector.startLogin({
     loginId: conn.login_id,
     password,
     otpEmail: conn.otp_email_id,
     proxyUrl,
     savedSessionJson: null,
   });
+  const loginRes = await resolveLoginWithAutoOtp({
+    startResult: startRes,
+    otpEmail: conn.otp_email_id,
+    imapAppPassword,
+    triggeredAtMs: startRes.otpRequestedAt || loginTriggeredAt,
+  });
   if (loginRes.status === "awaiting_otp") {
+    const challengeMsg =
+      loginRes.autoOtpError || `Enter OTP sent to ${conn.otp_email_id} to continue.`;
     await withDb((c) =>
       c.query(
         `
@@ -175,11 +487,11 @@ async function attemptAutoLoginForConn(conn) {
         SET status = 'awaiting_otp',
             otp_challenge_id = $1,
             otp_challenge_expires_at = $2,
-            last_error = 'OTP required to continue live fare check.',
+            last_error = $3,
             updated_at = NOW()
         WHERE account_role = 'search_pricing'
         `,
-        [loginRes.challengeId || null, loginRes.expiresAt || null]
+        [loginRes.challengeId || null, loginRes.expiresAt || null, challengeMsg]
       )
     );
     return {
@@ -190,7 +502,7 @@ async function attemptAutoLoginForConn(conn) {
         login_id: conn.login_id,
         challenge_id: loginRes.challengeId ?? null,
         expires_at: loginRes.expiresAt ?? null,
-        message: `Enter OTP sent to ${conn.otp_email_id} to continue.`,
+        message: challengeMsg,
       },
     };
   }
@@ -214,6 +526,10 @@ async function attemptAutoLoginForConn(conn) {
   conn.status = "connected";
   conn.encrypted_session_data = encSess;
   return { otpRequired: false, savedSessionJson: loginRes.sessionData };
+}
+
+async function attemptAutoLoginForConn(conn) {
+  return runSingleFlightAutoLogin(conn);
 }
 
 async function fetchFlightsWithAutoRelogin({
@@ -256,7 +572,9 @@ async function fetchFlightsWithAutoRelogin({
           otpRequired: true,
           challenge: {
             ...auth.challenge,
-            message: `Session expired for ${conn.login_id}. Enter OTP sent to ${conn.otp_email_id}.`,
+            message:
+              auth.challenge?.message ||
+              `Session expired for ${conn.login_id}. Enter OTP sent to ${conn.otp_email_id}.`,
           },
           flights: [],
         };
@@ -336,6 +654,165 @@ async function saveFailedWatchResult(watch, msg) {
   });
 }
 
+async function syncWatchScheduleFromPortal(conn, watch, priority = 0) {
+  const proxyUrl = conn.encrypted_proxy_url ? decryptSecret(conn.encrypted_proxy_url) : "";
+  const savedSessionJson = conn.encrypted_session_data
+    ? decryptSecret(conn.encrypted_session_data)
+    : null;
+  const emailRow = await withDb(async (c) => {
+    const r = await c.query(
+      "SELECT email FROM transaction_report_rows WHERE pnr = $1 ORDER BY imported_at DESC LIMIT 1",
+      [watch.pnr]
+    );
+    return r.rows[0]?.email || "";
+  });
+
+  const synced = await indigoConnector.syncBookingFromPortal({
+    pnr: watch.pnr,
+    lastName: watch.passenger_last_name || watch.passenger_name || "",
+    email: emailRow || conn.otp_email_id || "",
+    proxyUrl,
+    savedSessionJson,
+    priority,
+  });
+
+  if (synced.isCancelled) {
+    const updatedCancelled = await withDb(async (c) => {
+      const r = await c.query(
+        `
+        UPDATE price_watches
+        SET status = 'cancelled',
+            failure_code = NULL,
+            failure_reason = 'Cancelled on IndiGo Access portal.',
+            updated_at = NOW()
+        WHERE id = $1
+        RETURNING *
+        `,
+        [watch.id]
+      );
+      return r.rows[0];
+    });
+    return { watchRow: updatedCancelled, cancelled: true };
+  }
+
+  const idxMatch = String(watch.id).match(/_(\d+)$/);
+  const jIdx = idxMatch ? Number(idxMatch[1]) : 0;
+  const journey =
+    synced.journeys.find(
+      (j) =>
+        j.origin === String(watch.origin).toUpperCase() &&
+        j.destination === String(watch.destination).toUpperCase()
+    ) ||
+    synced.journeys[jIdx] ||
+    synced.journeys[0];
+
+  if (!journey) {
+    throw new Error(`IndiGo returned no active itinerary legs for PNR ${watch.pnr}.`);
+  }
+
+  const shouldFillBooked =
+    Number(watch.booked_amount ?? 0) <= 0 && synced.totalFareInr != null && synced.journeys.length === 1;
+  const newBookedMinor = shouldFillBooked ? Math.round(synced.totalFareInr * 100) : Number(watch.booked_amount ?? 0);
+  const newActualInr = shouldFillBooked ? synced.totalFareInr : watch.actual_ticket_fare_inr;
+  const passengerPatch =
+    Array.isArray(synced.passengers) && synced.passengers.length > 0
+      ? JSON.stringify({ synced_passengers: synced.passengers })
+      : null;
+
+  const updatedRow = await withDb(async (c) => {
+    const r = await c.query(
+      `
+      UPDATE price_watches
+      SET flight_number = $2,
+          origin = $3,
+          destination = $4,
+          depart_at = $5,
+          booked_amount = $6,
+          actual_ticket_fare_inr = $7,
+          fare_breakdown_json = CASE
+            WHEN $8::jsonb IS NOT NULL THEN COALESCE(fare_breakdown_json, '{}'::jsonb) || $8::jsonb
+            ELSE fare_breakdown_json
+          END,
+          status = CASE WHEN status = 'changed' THEN 'active' ELSE status END,
+          failure_code = NULL,
+          failure_reason = NULL,
+          updated_at = NOW()
+      WHERE id = $1
+      RETURNING *
+      `,
+      [
+        watch.id,
+        journey.flightNumber || watch.flight_number,
+        journey.origin,
+        journey.destination,
+        journey.departAt,
+        newBookedMinor,
+        newActualInr,
+        passengerPatch,
+      ]
+    );
+    return r.rows[0];
+  });
+  return { watchRow: updatedRow, cancelled: false };
+}
+
+async function evaluateAndSaveWatchWithScheduleSync({ conn, flights, watch, priority = 0 }) {
+  try {
+    const matched = matchWatchFare(flights, watch);
+    const saved = await saveMatchedWatchResult(watch, matched);
+    return { watch: saved, matched, otpRequired: false };
+  } catch (matchErr) {
+    const msg = matchErr instanceof Error ? matchErr.message : String(matchErr);
+    const isScheduleMiss =
+      msg.includes("Could not find IndiGo flight") ||
+      msg.includes("No IndiGo flights returned");
+    if (!isScheduleMiss || conn.status !== "connected") {
+      throw matchErr;
+    }
+
+    let syncRes;
+    try {
+      syncRes = await syncWatchScheduleFromPortal(conn, watch, priority);
+    } catch {
+      throw matchErr;
+    }
+
+    if (syncRes.cancelled) {
+      return {
+        watch: mapWatchRow(syncRes.watchRow),
+        matched: { fareMeta: { synced_status: "cancelled" } },
+        otpRequired: false,
+      };
+    }
+
+    const syncedWatch = syncRes.watchRow;
+    const sameRouteAndDate =
+      syncedWatch.origin === watch.origin &&
+      syncedWatch.destination === watch.destination &&
+      formatIstDateOnly(syncedWatch.depart_at) === formatIstDateOnly(watch.depart_at);
+
+    let searchFlights = flights;
+    if (!sameRouteAndDate) {
+      const outcome = await fetchFlightsWithAutoRelogin({
+        conn,
+        origin: syncedWatch.origin,
+        destination: syncedWatch.destination,
+        travelDate: formatIstDateOnly(syncedWatch.depart_at),
+        corporateCode: null,
+        priority,
+      });
+      if (outcome.otpRequired) {
+        return { otpRequired: true, challenge: outcome.challenge };
+      }
+      searchFlights = outcome.flights;
+    }
+
+    const matchedAfterSync = matchWatchFare(searchFlights, syncedWatch);
+    const saved = await saveMatchedWatchResult(syncedWatch, matchedAfterSync);
+    return { watch: saved, matched: matchedAfterSync, otpRequired: false };
+  }
+}
+
 function buildRouteDateBuckets(watches) {
   const buckets = new Map();
   for (const w of watches) {
@@ -357,72 +834,170 @@ function buildRouteDateBuckets(watches) {
 
 async function executeDeduplicatedJob(job, initialConn) {
   let deferredByBreaker = 0;
-  let conn = initialConn;
-  try {
-    for (const bucket of job._buckets) {
-      if (job._completedBucketKeys.has(bucket.key)) continue;
-      if (job.cancel_requested) {
-        job.status = "cancelled";
-        job.current_step = `Stopped at ${job.buckets_completed}/${job.buckets_total} route+dates.`;
-        job.finished_at = new Date().toISOString();
-        return { deferredByBreaker };
-      }
+  const remainingBuckets = job._buckets.filter((b) => !job._completedBucketKeys.has(b.key));
+  const desiredConcurrency = Math.min(4, Math.max(1, Number(job.concurrency || 3)));
+  indigoGuard.rateLimiter.setDesiredConcurrency(desiredConcurrency);
 
-      conn = (await getSearchConnection()) || conn;
-      job.current_watch_ids = bucket.watches.map((w) => w.id);
-      job.current_route_label = `${bucket.origin}→${bucket.destination} (${bucket.travelDate})`;
-      job.current_step = `Checking ${bucket.origin}→${bucket.destination} (${bucket.travelDate}) for ${bucket.watches.length} PNR(s)…`;
-      try {
-        const outcome = await fetchFlightsWithAutoRelogin({
-          conn,
-          origin: bucket.origin,
-          destination: bucket.destination,
-          travelDate: bucket.travelDate,
-          corporateCode: null,
-          priority: 1,
-        });
-        if (outcome.otpRequired) {
-          job.status = "awaiting_otp";
-          job.otp_challenge = outcome.challenge;
-          job.current_step = `Paused for OTP on ${bucket.origin}→${bucket.destination}.`;
-          job.current_watch_ids = [];
-          return { deferredByBreaker };
-        }
-        job.route_date_searches += 1;
-        for (const w of bucket.watches) {
-          try {
-            const matched = matchWatchFare(outcome.flights, w);
-            await saveMatchedWatchResult(w, matched);
-            job.items_succeeded += 1;
-          } catch (watchErr) {
-            const wMsg = watchErr instanceof Error ? watchErr.message : "Fare match failed.";
-            await saveFailedWatchResult(w, wMsg);
-            job.items_failed += 1;
-            job.error_summary = wMsg;
-          }
-        }
-        job._completedBucketKeys.add(bucket.key);
-        job.buckets_completed += 1;
-      } catch (bucketErr) {
-        if (bucketErr instanceof CircuitOpenError) {
-          deferredByBreaker += bucket.watches.length;
-          job.error_summary = bucketErr.message;
-          job.current_step = `Paused by cooldown: ${bucketErr.message}`;
-          break;
-        }
-        const bMsg = bucketErr instanceof Error ? bucketErr.message : "Route check failed.";
-        for (const w of bucket.watches) {
-          await saveFailedWatchResult(w, bMsg);
-          job.items_failed += 1;
-        }
-        job.error_summary = bMsg;
-        job._completedBucketKeys.add(bucket.key);
-        job.buckets_completed += 1;
+  const workerCount = Math.min(desiredConcurrency, Math.max(1, remainingBuckets.length));
+  const activeWatchIds = new Set();
+  const activeRoutes = new Map();
+  let cursor = 0;
+  const halt = { stop: false, otpChallenge: null };
+
+  const syncProgressLabels = () => {
+    job.current_watch_ids = Array.from(activeWatchIds);
+    const routes = Array.from(activeRoutes.values());
+    job.current_route_label = routes.length > 0 ? routes.slice(0, 4).join(" · ") : null;
+    if (routes.length > 0) {
+      job.current_step = `Checking ${routes.length} route+date(s) (${job.buckets_completed}/${job.buckets_total} done)…`;
+    }
+  };
+
+  async function processSingleBucket(bucket) {
+    const conn = (await getSearchConnection()) || initialConn;
+    const routeLabel = `${bucket.origin}→${bucket.destination} (${bucket.travelDate})`;
+    activeRoutes.set(bucket.key, routeLabel);
+    for (const w of bucket.watches) activeWatchIds.add(w.id);
+    syncProgressLabels();
+
+    try {
+      const outcome = await fetchFlightsWithAutoRelogin({
+        conn,
+        origin: bucket.origin,
+        destination: bucket.destination,
+        travelDate: bucket.travelDate,
+        corporateCode: null,
+        priority: 1,
+      });
+      if (outcome.otpRequired) {
+        halt.stop = true;
+        halt.otpChallenge = outcome.challenge;
+        job.status = "awaiting_otp";
+        job.otp_challenge = outcome.challenge;
+        job.error_summary = outcome.challenge?.message || null;
+        job.current_step = `Paused for OTP on ${bucket.origin}→${bucket.destination}.`;
+        return;
       }
+      job.route_date_searches += 1;
+
+      for (const w of bucket.watches) {
+        if (job.cancel_requested || halt.stop) break;
+        try {
+          const evalRes = await evaluateAndSaveWatchWithScheduleSync({
+            conn,
+            flights: outcome.flights,
+            watch: w,
+            priority: 1,
+          });
+          if (evalRes.otpRequired) {
+            halt.stop = true;
+            halt.otpChallenge = evalRes.challenge;
+            job.status = "awaiting_otp";
+            job.otp_challenge = evalRes.challenge;
+            job.error_summary = evalRes.challenge?.message || null;
+            job.current_step = `Paused for OTP on ${w.pnr}.`;
+            return;
+          }
+          job.items_succeeded += 1;
+        } catch (watchErr) {
+          const wMsg = watchErr instanceof Error ? watchErr.message : "Fare match failed.";
+          await saveFailedWatchResult(w, wMsg);
+          job.items_failed += 1;
+          job.error_summary = wMsg;
+        }
+      }
+      job._completedBucketKeys.add(bucket.key);
+      job.buckets_completed += 1;
+    } catch (bucketErr) {
+      if (bucketErr instanceof CircuitOpenError) {
+        halt.stop = true;
+        deferredByBreaker += bucket.watches.length;
+        job.error_summary = bucketErr.message;
+        job.current_step = `Paused by cooldown: ${bucketErr.message}`;
+        return;
+      }
+      const bMsg = bucketErr instanceof Error ? bucketErr.message : "Route check failed.";
+      for (const w of bucket.watches) {
+        await saveFailedWatchResult(w, bMsg);
+        job.items_failed += 1;
+      }
+      job.error_summary = bMsg;
+      job._completedBucketKeys.add(bucket.key);
+      job.buckets_completed += 1;
+    } finally {
+      activeRoutes.delete(bucket.key);
+      for (const w of bucket.watches) activeWatchIds.delete(w.id);
+      syncProgressLabels();
+    }
+  }
+
+  // Single-flight pre-check before fanning out parallel workers: prevents 3 workers
+  // from launching competing logins/OTPs or hitting uiClickLock simultaneously on cold start.
+  if (remainingBuckets.length > 0 && !job.cancel_requested && !halt.stop) {
+    const preConn = (await getSearchConnection()) || initialConn;
+    if (preConn && preConn.status !== "connected") {
+      job.current_step = preConn.encrypted_imap_app_password
+        ? "Signing in to IndiGo & capturing Gmail Auto-OTP…"
+        : "Signing in to IndiGo (OTP required)…";
+      try {
+        const preAuth = await attemptAutoLoginForConn(preConn);
+        if (preAuth.otpRequired) {
+          halt.stop = true;
+          halt.otpChallenge = preAuth.challenge;
+          job.status = "awaiting_otp";
+          job.otp_challenge = preAuth.challenge;
+          job.error_summary = preAuth.challenge?.message || null;
+          job.current_step = preAuth.challenge?.message || "Paused waiting for OTP.";
+        }
+      } catch (preErr) {
+        if (preErr instanceof CircuitOpenError) {
+          halt.stop = true;
+          deferredByBreaker = remainingBuckets.reduce((sum, b) => sum + b.watches.length, 0);
+          job.error_summary = preErr.message;
+          job.current_step = `Paused by cooldown: ${preErr.message}`;
+        } else {
+          halt.stop = true;
+          const pMsg = preErr instanceof Error ? preErr.message : "IndiGo login failed.";
+          job.error_summary = pMsg;
+          job.current_step = pMsg;
+        }
+      }
+    }
+
+    // If search template is cold, run only the first bucket sequentially so 1 worker
+    // warms up the IndiGo API template before parallel fetchInPage workers fan out.
+    if (!halt.stop && !job.cancel_requested && !loadSearchTemplate("access.goindigo.in")) {
+      const firstBucket = remainingBuckets[0];
+      cursor = 1;
+      if (firstBucket) {
+        await processSingleBucket(firstBucket);
+      }
+    }
+  }
+
+  async function runBucketWorker() {
+    while (!job.cancel_requested && !halt.stop) {
+      const idx = cursor;
+      cursor += 1;
+      const bucket = remainingBuckets[idx];
+      if (!bucket) break;
+      await processSingleBucket(bucket);
+    }
+  }
+
+  try {
+    if (remainingBuckets.length > 0 && !job.cancel_requested) {
+      await Promise.all(Array.from({ length: workerCount }, () => runBucketWorker()));
+    }
+
+    if (halt.otpChallenge) {
+      job.current_watch_ids = [];
+      return { deferredByBreaker };
     }
 
     if (job.cancel_requested) {
       job.status = "cancelled";
+      job.current_step = `Stopped at ${job.buckets_completed}/${job.buckets_total} route+dates.`;
     } else if (deferredByBreaker > 0) {
       job.status = "interrupted";
     } else if (job.items_failed > 0) {
@@ -459,6 +1034,8 @@ function isTransientDbError(err) {
     msg.includes("econnreset") ||
     msg.includes("connection terminated") ||
     msg.includes("connection timeout") ||
+    msg.includes("timeout exceeded") ||
+    msg.includes("trying to connect") ||
     msg.includes("connection error") ||
     msg.includes("terminating connection")
   );
@@ -590,11 +1167,14 @@ export async function handleApiRequest(req, res) {
         });
       }
 
+      const requestedConcurrency = Math.min(4, Math.max(1, Number(body.concurrency || 3)));
+
       if (body.resume_job_id && jobRegistry.has(String(body.resume_job_id))) {
         const existingJob = jobRegistry.get(String(body.resume_job_id));
         if (existingJob.status === "running") {
           return sendJson(res, 200, serializeJob(existingJob));
         }
+        existingJob.concurrency = requestedConcurrency;
         existingJob.status = "running";
         existingJob.otp_challenge = null;
         existingJob.error_summary = null;
@@ -633,6 +1213,7 @@ export async function handleApiRequest(req, res) {
         id: crypto.randomUUID().slice(0, 12),
         job_type: "price_watch",
         trigger: "manual_web",
+        concurrency: requestedConcurrency,
         status: buckets.length === 0 ? "completed" : "running",
         items_total: eligible.length,
         items_succeeded: 0,
@@ -765,6 +1346,9 @@ export async function handleApiRequest(req, res) {
       const password = String(body.password || "");
       const otpEmail = String(body.otp_email_id || "").trim().toLowerCase();
       const proxyUrl = String(body.proxy_url || "").trim();
+      const imapAppPasswordInput = String(body.imap_app_password || "")
+        .replace(/\s+/g, "")
+        .trim();
       if (!loginId || !password || !otpEmail) {
         return sendJson(res, 400, { detail: "Login ID, Password, and Gmail Address are required." });
       }
@@ -779,37 +1363,52 @@ export async function handleApiRequest(req, res) {
         existing?.status === "connected" && existing?.encrypted_session_data
           ? decryptSecret(existing.encrypted_session_data)
           : null;
+      const effectiveImapPass =
+        imapAppPasswordInput ||
+        (existing?.encrypted_imap_app_password
+          ? decryptSecret(existing.encrypted_imap_app_password)
+          : "");
       const connId = existing?.id || crypto.randomUUID().slice(0, 12);
 
       const encPass = encryptSecret(password);
       const encProxy = proxyUrl ? encryptSecret(proxyUrl) : null;
+      const encImapPass = imapAppPasswordInput ? encryptSecret(imapAppPasswordInput) : null;
 
       await withDb((c) =>
         c.query(
           `
           INSERT INTO vendor_connections (
             id, tenant_id, vendor_code, account_role, login_id,
-            encrypted_password, otp_email_id, encrypted_proxy_url, status, last_error
-          ) VALUES ($1, 'default_agency', 'indigo', 'search_pricing', $2, $3, $4, $5, 'awaiting_otp', NULL)
+            encrypted_password, otp_email_id, encrypted_proxy_url,
+            encrypted_imap_app_password, status, last_error
+          ) VALUES ($1, 'default_agency', 'indigo', 'search_pricing', $2, $3, $4, $5, $6, 'awaiting_otp', NULL)
           ON CONFLICT (account_role) DO UPDATE SET
             login_id = EXCLUDED.login_id,
             encrypted_password = EXCLUDED.encrypted_password,
             otp_email_id = EXCLUDED.otp_email_id,
             encrypted_proxy_url = COALESCE(EXCLUDED.encrypted_proxy_url, vendor_connections.encrypted_proxy_url),
+            encrypted_imap_app_password = COALESCE(EXCLUDED.encrypted_imap_app_password, vendor_connections.encrypted_imap_app_password),
             last_error = NULL,
             updated_at = NOW()
           `,
-          [connId, loginId, encPass, otpEmail, encProxy]
+          [connId, loginId, encPass, otpEmail, encProxy, encImapPass]
         )
       );
 
       try {
-        const result = await indigoConnector.startLogin({
+        const loginTriggeredAt = Date.now();
+        const startRes = await indigoConnector.startLogin({
           loginId,
           password,
           otpEmail,
           proxyUrl,
           savedSessionJson: prevSession,
+        });
+        const result = await resolveLoginWithAutoOtp({
+          startResult: startRes,
+          otpEmail,
+          imapAppPassword: effectiveImapPass,
+          triggeredAtMs: startRes.otpRequestedAt || loginTriggeredAt,
         });
 
         const updated = await withDb(async (c) => {
@@ -838,12 +1437,12 @@ export async function handleApiRequest(req, res) {
             SET status = 'awaiting_otp',
                 otp_challenge_id = $1,
                 otp_challenge_expires_at = $2,
-                last_error = NULL,
+                last_error = $3,
                 updated_at = NOW()
             WHERE account_role = 'search_pricing'
             RETURNING *
             `,
-            [result.challengeId || null, result.expiresAt || null]
+            [result.challengeId || null, result.expiresAt || null, result.autoOtpError || null]
           );
           return mapConnectorRow(r.rows[0]);
         });
@@ -902,20 +1501,56 @@ export async function handleApiRequest(req, res) {
 
     if (method === "POST" && pathname === "/api/v1/connectors/indigo/retrigger-otp") {
       try {
+        const conn = await getSearchConnection();
+        const triggeredAt = Date.now();
         const retried = await indigoConnector.retriggerOtp();
+        const imapAppPassword = conn?.encrypted_imap_app_password
+          ? decryptSecret(conn.encrypted_imap_app_password)
+          : "";
+        const resolved = await resolveLoginWithAutoOtp({
+          startResult: retried,
+          otpEmail: conn?.otp_email_id || "",
+          imapAppPassword,
+          triggeredAtMs: triggeredAt,
+        });
+
         const updated = await withDb(async (c) => {
+          if (resolved.status === "connected" && resolved.sessionData) {
+            const encSess = encryptSecret(resolved.sessionData);
+            const r = await c.query(
+              `
+              UPDATE vendor_connections
+              SET status = 'connected',
+                  encrypted_session_data = $1,
+                  otp_challenge_id = NULL,
+                  otp_challenge_expires_at = NULL,
+                  last_verified_at = NOW(),
+                  last_error = NULL,
+                  updated_at = NOW()
+              WHERE account_role = 'search_pricing'
+              RETURNING *
+              `,
+              [encSess]
+            );
+            lastAutoLoginCompletedAt = Date.now();
+            return mapConnectorRow(r.rows[0]);
+          }
           const r = await c.query(
             `
             UPDATE vendor_connections
             SET status = 'awaiting_otp',
                 otp_challenge_id = $1,
                 otp_challenge_expires_at = $2,
-                last_error = NULL,
+                last_error = $3,
                 updated_at = NOW()
             WHERE account_role = 'search_pricing'
             RETURNING *
             `,
-            [retried.challengeId || null, retried.expiresAt || null]
+            [
+              resolved.challengeId || null,
+              resolved.expiresAt || null,
+              resolved.autoOtpError || null,
+            ]
           );
           return mapConnectorRow(r.rows[0]);
         });
@@ -928,33 +1563,68 @@ export async function handleApiRequest(req, res) {
 
     if (method === "POST" && pathname === "/api/v1/search/flights") {
       const body = await readJsonBody(req);
-      const conn = await withDb(async (c) => {
-        const r = await c.query(
-          "SELECT * FROM vendor_connections WHERE account_role = 'search_pricing'"
-        );
-        return r.rows[0] || null;
-      });
-      if (!conn || conn.status !== "connected") {
+      const conn = await getSearchConnection();
+      if (!conn) {
         return sendJson(res, 409, {
           detail: "Connect your IndiGo Search Account in Suppliers before searching fares.",
         });
       }
-      const proxyUrl = conn.encrypted_proxy_url ? decryptSecret(conn.encrypted_proxy_url) : "";
-      const savedSessionJson = conn.encrypted_session_data
-        ? decryptSecret(conn.encrypted_session_data)
-        : null;
 
       try {
-        const results = await indigoConnector.searchFlights({
-          origin: body.origin,
-          destination: body.destination,
-          travelDate: body.travel_date,
-          cabin: body.cabin || "Economy",
-          corporateCode: body.corporate_code || null,
-          passengerCount: 1,
-          proxyUrl,
-          savedSessionJson,
-        });
+        const proxyUrl = conn.encrypted_proxy_url ? decryptSecret(conn.encrypted_proxy_url) : "";
+        let savedSessionJson = conn.encrypted_session_data
+          ? decryptSecret(conn.encrypted_session_data)
+          : null;
+
+        if (conn.status !== "connected") {
+          const auth = await attemptAutoLoginForConn(conn);
+          if (auth.otpRequired) {
+            return sendJson(res, 409, {
+              otp_required: true,
+              ...auth.challenge,
+              detail: auth.challenge.message,
+            });
+          }
+          savedSessionJson = auth.savedSessionJson;
+        }
+
+        let results;
+        try {
+          results = await indigoConnector.searchFlights({
+            origin: body.origin,
+            destination: body.destination,
+            travelDate: body.travel_date,
+            cabin: body.cabin || "Economy",
+            corporateCode: body.corporate_code || null,
+            passengerCount: 1,
+            proxyUrl,
+            savedSessionJson,
+          });
+        } catch (searchErr) {
+          if (searchErr instanceof PortalSessionExpiredError) {
+            const auth = await attemptAutoLoginForConn(conn);
+            if (auth.otpRequired) {
+              return sendJson(res, 409, {
+                otp_required: true,
+                ...auth.challenge,
+                detail: auth.challenge.message,
+              });
+            }
+            results = await indigoConnector.searchFlights({
+              origin: body.origin,
+              destination: body.destination,
+              travelDate: body.travel_date,
+              cabin: body.cabin || "Economy",
+              corporateCode: body.corporate_code || null,
+              passengerCount: 1,
+              proxyUrl,
+              savedSessionJson: auth.savedSessionJson,
+            });
+          } else {
+            throw searchErr;
+          }
+        }
+
         return sendJson(res, 200, {
           vendor_statuses: [
             {
@@ -967,21 +1637,6 @@ export async function handleApiRequest(req, res) {
           results,
         });
       } catch (err) {
-        if (err instanceof PortalSessionExpiredError) {
-          await withDb((c) =>
-            c.query(
-              "UPDATE vendor_connections SET status = 'awaiting_otp', last_error = $1, updated_at = NOW() WHERE account_role = 'search_pricing'",
-              [err.message]
-            )
-          );
-          return sendJson(res, 409, {
-            otp_required: true,
-            account_role: "search_pricing",
-            otp_email_id: conn.otp_email_id,
-            login_id: conn.login_id,
-            detail: err.message,
-          });
-        }
         if (err instanceof CircuitOpenError) {
           return sendJson(res, 429, { detail: err.message });
         }
@@ -997,7 +1652,6 @@ export async function handleApiRequest(req, res) {
 
     if (method === "GET" && pathname === "/api/v1/pnr-watches") {
       const items = await withDb(async (c) => {
-        await c.query("DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'");
         const result = await c.query(`
           SELECT *
           FROM price_watches
@@ -1045,7 +1699,6 @@ export async function handleApiRequest(req, res) {
       const q = (urlObj.searchParams.get("q") || "").trim().toUpperCase();
 
       const data = await withDb(async (c) => {
-        await c.query("DELETE FROM price_watches WHERE depart_at <= NOW() + INTERVAL '48 hours'");
         const allRes = await c.query(`
           SELECT *
           FROM price_watches
@@ -1194,9 +1847,20 @@ export async function handleApiRequest(req, res) {
           });
         }
 
-        const matched = matchWatchFare(outcome.flights, watch);
-        const updated = await saveMatchedWatchResult(watch, matched);
-        return sendJson(res, 200, { watch: updated, evaluation: matched.fareMeta });
+        const evalRes = await evaluateAndSaveWatchWithScheduleSync({
+          conn,
+          flights: outcome.flights,
+          watch,
+          priority: 0,
+        });
+        if (evalRes.otpRequired) {
+          return sendJson(res, 409, {
+            otp_required: true,
+            ...evalRes.challenge,
+            detail: evalRes.challenge.message,
+          });
+        }
+        return sendJson(res, 200, { watch: evalRes.watch, evaluation: evalRes.matched.fareMeta });
       } catch (err) {
         if (err instanceof CircuitOpenError) {
           return sendJson(res, 200, {
@@ -1208,6 +1872,74 @@ export async function handleApiRequest(req, res) {
         const updatedFail = await saveFailedWatchResult(watch, msg);
         return sendJson(res, 200, { watch: updatedFail, error: msg });
       }
+    }
+
+    const syncMatch = pathname.match(/^\/api\/v1\/price-watches\/([^/]+)\/sync-booking$/);
+    if (method === "POST" && syncMatch) {
+      const watchId = decodeURIComponent(syncMatch[1]);
+      const watch = await withDb(async (c) => {
+        const r = await c.query("SELECT * FROM price_watches WHERE id = $1", [watchId]);
+        return r.rows[0] || null;
+      });
+      if (!watch) {
+        return sendJson(res, 404, { detail: "Price watch not found." });
+      }
+      const conn = await getSearchConnection();
+      if (!conn || conn.status !== "connected") {
+        return sendJson(res, 409, {
+          detail: "Connect and verify OTP on Suppliers before syncing live PNR itinerary details.",
+        });
+      }
+      try {
+        const syncRes = await syncWatchScheduleFromPortal(conn, watch, 0);
+        return sendJson(res, 200, {
+          watch: mapWatchRow(syncRes.watchRow),
+          cancelled: Boolean(syncRes.cancelled),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to sync PNR from IndiGo portal.";
+        return sendJson(res, 200, { watch: mapWatchRow(watch), error: msg });
+      }
+    }
+
+    const pnrMatch = pathname.match(/^\/api\/v1\/pnrs\/([A-Za-z0-9]+)$/);
+    if (method === "GET" && pnrMatch) {
+      const targetPnr = pnrMatch[1].trim().toUpperCase();
+      const detail = await withDb(async (c) => {
+        const [watchRes, txRes] = await Promise.all([
+          c.query(
+            "SELECT * FROM price_watches WHERE pnr = $1 ORDER BY depart_at ASC",
+            [targetPnr]
+          ),
+          c.query(
+            "SELECT source_file, raw_data FROM transaction_report_rows WHERE pnr = $1",
+            [targetPnr]
+          ),
+        ]);
+        if (watchRes.rows.length === 0 && txRes.rows.length === 0) {
+          return null;
+        }
+        const watchIds = watchRes.rows.map((w) => w.id);
+        let snapRows = [];
+        if (watchIds.length > 0) {
+          const snapRes = await c.query(
+            `
+            SELECT id, watch_id, checked_amount, currency, raw_fare_meta, checked_at
+            FROM price_watch_snapshots
+            WHERE watch_id = ANY($1::text[])
+            ORDER BY checked_at DESC
+            LIMIT 60
+            `,
+            [watchIds]
+          );
+          snapRows = snapRes.rows;
+        }
+        return buildPnrDetailPayload(targetPnr, watchRes.rows, txRes.rows, snapRows);
+      });
+      if (!detail) {
+        return sendJson(res, 404, { detail: `PNR ${targetPnr} not found.` });
+      }
+      return sendJson(res, 200, detail);
     }
 
     const snapshotsMatch = pathname.match(/^\/api\/v1\/price-watches\/([^/]+)\/snapshots$/);

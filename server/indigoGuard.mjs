@@ -106,6 +106,8 @@ class IndiGoCircuitBreaker {
     this.consecutiveTrips += 1;
     this.cooldownUntilMs = Date.now() + waitMs;
     this.lastReason = reason;
+    // Step down concurrency immediately when IndiGo signals rate limiting or block
+    indigoGuard?.rateLimiter?.stepDownConcurrency?.();
     const mins = Math.round(waitMs / 60000);
     return mins;
   }
@@ -114,6 +116,7 @@ class IndiGoCircuitBreaker {
     this.consecutiveTrips = 0;
     this.cooldownUntilMs = 0;
     this.lastReason = null;
+    indigoGuard?.rateLimiter?.restoreDefaultConcurrency?.();
   }
 
   resetManual() {
@@ -140,16 +143,41 @@ function randomInt(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
-class SerializedRateLimiter {
-  constructor({ maxPerMinute = 3, maxPerHour = 60, minGapMs = 9000, maxGapMs = 13000 } = {}) {
+export class BoundedRateLimiter {
+  constructor({
+    defaultConcurrency = 3,
+    maxPerMinute = 18,
+    maxPerHour = 240,
+    minGapMs = 450,
+    maxGapMs = 950,
+  } = {}) {
+    this.defaultConcurrency = Math.min(4, Math.max(1, Number(defaultConcurrency) || 3));
+    this.effectiveConcurrency = this.defaultConcurrency;
     this.maxPerMinute = maxPerMinute;
     this.maxPerHour = maxPerHour;
     this.minGapMs = minGapMs;
     this.maxGapMs = maxGapMs;
     this.queue = [];
-    this.active = false;
-    this.lastCompletedMs = 0;
+    this.activeCount = 0;
+    this.draining = false;
+    this.lastStartedMs = 0;
     this.timestamps = [];
+    this.paceLockTail = Promise.resolve();
+  }
+
+  setDesiredConcurrency(n) {
+    const clamped = Math.min(4, Math.max(1, Math.trunc(Number(n) || this.defaultConcurrency)));
+    this.effectiveConcurrency = clamped;
+  }
+
+  stepDownConcurrency() {
+    this.effectiveConcurrency = 1;
+  }
+
+  restoreDefaultConcurrency() {
+    if (this.effectiveConcurrency < this.defaultConcurrency) {
+      this.effectiveConcurrency = this.defaultConcurrency;
+    }
   }
 
   _prune() {
@@ -159,22 +187,44 @@ class SerializedRateLimiter {
     }
   }
 
-  async _waitWindow() {
-    this._prune();
-    const now = Date.now();
+  async _waitWindowSerialized() {
+    const prev = this.paceLockTail;
+    let release;
+    this.paceLockTail = new Promise((r) => {
+      release = r;
+    });
+    await prev;
+    try {
+      this._prune();
+      const now = Date.now();
+      const baseGapMin = this.effectiveConcurrency === 1 ? Math.max(this.minGapMs, 1500) : this.minGapMs;
+      const baseGapMax = this.effectiveConcurrency === 1 ? Math.max(this.maxGapMs, 2600) : this.maxGapMs;
 
-    if (this.lastCompletedMs > 0) {
-      const gap = randomInt(this.minGapMs, this.maxGapMs) + randomInt(500, 1500);
-      const waitGap = this.lastCompletedMs + gap - now;
-      if (waitGap > 0) await sleep(waitGap);
-    }
+      if (this.lastStartedMs > 0) {
+        const gap = randomInt(baseGapMin, baseGapMax);
+        const waitGap = this.lastStartedMs + gap - now;
+        if (waitGap > 0) await sleep(waitGap);
+      }
 
-    this._prune();
-    const minCutoff = Date.now() - 60 * 1000;
-    const lastMinute = this.timestamps.filter((t) => t >= minCutoff);
-    if (lastMinute.length >= this.maxPerMinute) {
-      const waitMin = lastMinute[0] + 60 * 1000 - Date.now() + 250;
-      if (waitMin > 0) await sleep(waitMin);
+      this._prune();
+      const minCutoff = Date.now() - 60 * 1000;
+      const lastMinute = this.timestamps.filter((t) => t >= minCutoff);
+      if (lastMinute.length >= this.maxPerMinute) {
+        const waitMin = lastMinute[0] + 60 * 1000 - Date.now() + 250;
+        if (waitMin > 0) await sleep(waitMin);
+      }
+
+      this._prune();
+      if (this.timestamps.length >= this.maxPerHour) {
+        const waitHr = this.timestamps[0] + 3600 * 1000 - Date.now() + 500;
+        if (waitHr > 0) await sleep(Math.min(waitHr, 60000));
+      }
+
+      const stamp = Date.now();
+      this.lastStartedMs = stamp;
+      this.timestamps.push(stamp);
+    } finally {
+      release();
     }
   }
 
@@ -188,31 +238,36 @@ class SerializedRateLimiter {
       } else {
         this.queue.push(entry);
       }
-      void this._drain();
+      this._schedule();
     });
   }
 
-  async _drain() {
-    if (this.active) return;
-    this.active = true;
+  _schedule() {
+    if (this.draining) return;
+    this.draining = true;
     try {
-      while (this.queue.length > 0) {
+      while (this.activeCount < this.effectiveConcurrency && this.queue.length > 0) {
         const item = this.queue.shift();
-        try {
-          if (item.applyPacing) {
-            await this._waitWindow();
-          }
-          this.timestamps.push(Date.now());
-          const result = await item.fn();
-          this.lastCompletedMs = Date.now();
-          item.resolve(result);
-        } catch (err) {
-          this.lastCompletedMs = Date.now();
-          item.reject(err);
-        }
+        this.activeCount += 1;
+        void this._executeEntry(item);
       }
     } finally {
-      this.active = false;
+      this.draining = false;
+    }
+  }
+
+  async _executeEntry(item) {
+    try {
+      if (item.applyPacing) {
+        await this._waitWindowSerialized();
+      }
+      const result = await item.fn();
+      item.resolve(result);
+    } catch (err) {
+      item.reject(err);
+    } finally {
+      this.activeCount -= 1;
+      this._schedule();
     }
   }
 
@@ -220,8 +275,10 @@ class SerializedRateLimiter {
     this._prune();
     const minCutoff = Date.now() - 60 * 1000;
     return {
-      concurrency: 1,
-      active: this.active,
+      concurrency: this.effectiveConcurrency,
+      default_concurrency: this.defaultConcurrency,
+      active: this.activeCount > 0,
+      active_workers: this.activeCount,
       queued_live: this.queue.filter((i) => i.priority === 0).length,
       queued_background: this.queue.filter((i) => i.priority > 0).length,
       requests_last_minute: this.timestamps.filter((t) => t >= minCutoff).length,
@@ -254,10 +311,40 @@ class SingleFlightLock {
 
 export const indigoGuard = {
   circuitBreaker: new IndiGoCircuitBreaker(),
-  rateLimiter: new SerializedRateLimiter(),
+  rateLimiter: new BoundedRateLimiter({
+    defaultConcurrency: Number(process.env.INDIGO_CONCURRENCY || 3),
+  }),
   authLock: new SingleFlightLock(),
+  uiClickLock: new SingleFlightLock(),
   liveRuntimeHeaders: new Map(), // host -> { [header]: value }
 };
+
+export function refreshRuntimeHeaders(host, rawHeaders = {}) {
+  try {
+    const existing = indigoGuard.liveRuntimeHeaders.get(host) || {};
+    const merged = { ...existing };
+    let changed = false;
+    for (const [k, v] of Object.entries(rawHeaders)) {
+      if (!v) continue;
+      const val = String(v);
+      if (merged[k] !== val) {
+        merged[k] = val;
+        changed = true;
+      }
+    }
+    if (changed) {
+      indigoGuard.liveRuntimeHeaders.set(host, merged);
+      fs.mkdirSync(TEMPLATE_DIR, { recursive: true });
+      fs.writeFileSync(
+        path.join(TEMPLATE_DIR, `${host}.runtime.enc`),
+        encryptSecret(JSON.stringify(merged)),
+        "utf8"
+      );
+    }
+  } catch {
+    // Non-fatal header cache failure
+  }
+}
 
 export function sanitizeHeadersForDisk(headers = {}) {
   const clean = {};

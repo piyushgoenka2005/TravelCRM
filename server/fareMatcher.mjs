@@ -1,16 +1,4 @@
-const PRODUCT_CLASS_LABELS = {
-  R: "Economy (Saver R)",
-  F: "Corporate Plus (F)",
-  M: "Corporate Fare (M)",
-  J: "Flexi Plus Fare (J)",
-  O: "IndiGo UpFront (O)",
-  S: "Economy (S)",
-  SM: "SME Corporate (SM)",
-  CP: "Corporate (CP)",
-  BF: "Stretch Corporate (BF)",
-  BR: "IndiGoStretch Business (BR)",
-  BC: "IndiGoStretch Business (BC)",
-};
+import { PRODUCT_CLASS_CATALOG } from "./fareCalculator.mjs";
 
 export function normalizeFlightNumber(raw) {
   const parts = String(raw || "")
@@ -31,6 +19,8 @@ export function normalizeFlightNumber(raw) {
 
 export function classifyFareCabin(productClass, fareName = "") {
   const pc = String(productClass || "").trim().toUpperCase();
+  const catalogEntry = PRODUCT_CLASS_CATALOG[pc];
+  if (catalogEntry) return catalogEntry.cabin;
   const label = String(fareName || "").toUpperCase();
   if (
     pc === "BR" ||
@@ -46,7 +36,7 @@ export function classifyFareCabin(productClass, fareName = "") {
 
 export function formatProductClassLabel(productClass, cabin) {
   const pc = String(productClass || "").trim().toUpperCase();
-  if (PRODUCT_CLASS_LABELS[pc]) return PRODUCT_CLASS_LABELS[pc];
+  if (PRODUCT_CLASS_CATALOG[pc]) return PRODUCT_CLASS_CATALOG[pc].label;
   return pc ? `${cabin} (${pc})` : cabin;
 }
 
@@ -225,7 +215,23 @@ export function matchWatchFare(flights, watch) {
   let selectedFare = null;
   let mappingRule = "exact_class";
 
-  if (isCorp) {
+  if (bookedCabin === "Business") {
+    if (isCorp) {
+      selectedFare =
+        matchedFlight.fares.find((f) => f.productClass === "BF" && f.isActive !== false) ||
+        matchedFlight.fares.find((f) => f.productClass === "BF") ||
+        (bookedPc ? matchedFlight.fares.find((f) => f.productClass === bookedPc) : null) ||
+        matchedFlight.fares.find((f) => f.cabin === "Business") ||
+        null;
+      mappingRule = selectedFare?.productClass === "BF" ? "stretch_corporate_bf" : "stretch_business_fallback";
+    } else {
+      selectedFare =
+        (bookedPc ? matchedFlight.fares.find((f) => f.productClass === bookedPc) : null) ||
+        matchedFlight.fares.find((f) => f.cabin === "Business") ||
+        null;
+      mappingRule = selectedFare?.productClass === bookedPc ? "exact_stretch_class" : "stretch_business_fallback";
+    }
+  } else if (isCorp) {
     const corpPlusFare =
       matchedFlight.fares.find((f) => f.productClass === "F" && f.isActive !== false) ||
       matchedFlight.fares.find((f) => f.productClass === "F") ||
